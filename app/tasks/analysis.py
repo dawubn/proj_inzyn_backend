@@ -258,6 +258,7 @@ def _load_rules_for_document_type(
         .options(selectinload(ValidationProfile.rules))
         .where(
             ValidationProfile.document_type == document_type,
+            ValidationProfile.owner_id.is_(None),
             ValidationProfile.is_active.is_(True),
         )
         .order_by(ValidationProfile.created_at.desc())
@@ -315,20 +316,46 @@ def _validate_and_save_report(  # noqa: PLR0913
     confidence: float,
     extraction: FormalExtractionResult | None = None,
 ) -> None:
+    from app.models.validation_rule import ValidationRule
+    from app.schemas.custom_validation_profile import PROFILE_SNAPSHOT_PARAM, ProfileSnapshot
+    from app.services.custom_validation_profile import evaluate_profile_rules
     from app.services.formal_issue_locator import locate_formal_issues
     from app.services.formal_report import FormalValidationService, resolve_document_type
     from app.services.formal_validation import FormalDocumentExtractor
 
-    effective, type_summary = resolve_document_type(
-        document.document_type if document else None, detected_type, confidence
-    )
+    saved_profile = (analysis.pipeline_params or {}).get(PROFILE_SNAPSHOT_PARAM)
+    snapshot = ProfileSnapshot.model_validate(saved_profile) if saved_profile is not None else None
+    requested_type = document.document_type if document else None
+    effective, type_summary = resolve_document_type(requested_type, detected_type, confidence)
     if extraction is None or extraction.validation_document_type != effective:
         extraction = FormalDocumentExtractor().extract(analysis.ocr_raw_result, effective)
     analysis.extracted_fields = extraction.fields
-    profile_name, rules = _load_rules_for_document_type(session, effective)
+    profile_name: str | None
+    rule_results = None
+    if snapshot:
+        profile_name = snapshot.name
+        rules = [
+            ValidationRule(profile_id=snapshot.profile_id, **rule.model_dump(), is_active=True)
+            for rule in snapshot.rules
+        ]
+        rule_results = evaluate_profile_rules(
+            rules, snapshot.document_type, extraction, analysis.ocr_raw_result
+        )
+    else:
+        profile_name, rules = _load_rules_for_document_type(session, effective)
     issues, summary = FormalValidationService().build_report(
-        rules, extraction.fields, profile_name, effective
+        rules,
+        extraction.fields,
+        profile_name,
+        effective,
+        include_relations=snapshot is None,
+        rule_results=rule_results,
     )
+    if snapshot:
+        summary.update(
+            custom_profile_id=str(snapshot.profile_id),
+            custom_profile_revision=snapshot.revision,
+        )
     issues = locate_formal_issues(issues, analysis.tesseract_words or [])
     summary.update(type_summary)
     _upsert_report(session, analysis.id, issues, summary)

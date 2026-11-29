@@ -22,6 +22,7 @@ from app.core.exceptions import NotFoundError
 from app.models.analysis_report import AnalysisReport
 from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
+from app.schemas.custom_validation_profile import custom_document_type_name
 from app.services.page_preview import PagePreviewService, PreviewVariant
 
 logger = structlog.get_logger(__name__)
@@ -46,6 +47,7 @@ VALIDATION_STATUS_LABELS = {
     "incomplete": "Dokument niekompletny",
     "indeterminate": "Wymaga weryfikacji",
     "unsupported": "Rodzaj dokumentu nie jest jeszcze sprawdzany",
+    "profile_type_not_covered": "Wybrany profil nie zawiera reguł dla tego typu dokumentu",
 }
 OUTCOME_LABELS = {
     "pass": "Spełnione",
@@ -219,6 +221,8 @@ def _format_date(value: datetime | None) -> str:
 
 
 def _document_type(document: Document, analysis: DocumentAnalysis) -> str:
+    if name := custom_document_type_name(analysis.pipeline_params):
+        return name
     value = str(document.document_type or "unknown")
     if value == "unknown":
         value = analysis.detected_document_type or "unknown"
