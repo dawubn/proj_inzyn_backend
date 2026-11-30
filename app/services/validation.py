@@ -11,11 +11,21 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from pydantic import ValidationError as SchemaError
+
 from app.enums.analysis import ValidationSeverity
 from app.models.validation_rule import ValidationRule
 from app.schemas.analysis_report import ValidationIssue
+from app.schemas.custom_validation_profile import DocumentCheck, DocumentClause
+from app.services.custom_document_checks import MAX_DOCUMENT_RULE_LENGTH, DocumentChecks
+from app.services.custom_regex import (
+    MAX_VALUE_LENGTH,
+    InvalidCustomPatternError,
+    compile_custom_pattern,
+)
 
-ENGINE_VERSION = "formal-rules-2.3"
+ENGINE_VERSION = "formal-rules-2.8"
+
 
 _REASON_MESSAGES = {
     "MASK_TYPE_MISMATCH": "Ukryta wartość dotyczy innego rodzaju danych. Sprawdź właściwe pole.",
@@ -73,6 +83,7 @@ class RuleResult:
     reason_code: str
     message: str
     evidence: list[dict[str, Any]] = field(default_factory=list)
+    source_document_type: str | None = None
 
     def to_issue(self) -> ValidationIssue | None:
         if self.outcome in {"pass", "not_applicable"}:
@@ -233,6 +244,8 @@ class RuleEngineService:
                 f"Nie udało się wykonać kontroli „{rule.name}”: nieprawidłowa konfiguracja reguły."
             ),
         )
+        if rule.rule_type in {"document_contains", "document_rule"}:
+            return self._document_rule(rule, fields, result)
         if rule.rule_type not in {"required_field", "regex_match", "date_range", "compare_fields"}:
             result.reason_code = "UNKNOWN_RULE_TYPE"
             return result
@@ -269,7 +282,7 @@ class RuleEngineService:
             return result
         try:
             if rule.rule_type == "regex_match":
-                self._regex(rule, fields, result)
+                self._regex(rule, fields, observation, result)
             else:
                 self._date_range(rule, fields, result)
         except (re.error, TypeError, ValueError):
@@ -279,6 +292,84 @@ class RuleEngineService:
             "fail": "wartość nie spełnia wymagania.",
             "unknown": "wartość niedostępna; wymaga weryfikacji.",
         }.get(result.outcome, "błąd wykonania kontroli.")
+        if (
+            result.outcome == "fail"
+            and (
+                rule.rule_config.get("custom_message")
+                or rule.rule_config.get("regex_engine") == "re2"
+            )
+            and isinstance(message := rule.rule_config.get("message"), str)
+        ):
+            result.message = message
+        return result
+
+    def _document_rule(
+        self, rule: ValidationRule, fields: dict[str, Any], result: RuleResult
+    ) -> RuleResult:
+        raw_text = fields.get("document_text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            result.outcome, result.reason_code = "unknown", "NO_TEXT"
+            result.message = _REASON_MESSAGES["NO_TEXT"]
+            return result
+        if len(raw_text) > MAX_DOCUMENT_RULE_LENGTH:
+            result.outcome, result.reason_code = "unknown", "DOCUMENT_TEXT_TOO_LONG"
+            result.message = "Tekst jest zbyt długi do sprawdzenia tą regułą."
+            return result
+        try:
+            checks = DocumentChecks(raw_text, fields)
+            if rule.rule_type == "document_contains":
+                return self._document_contains(rule, checks, result)
+            assertion = DocumentClause.model_validate(rule.rule_config.get("assertion"))
+            prerequisite_data = rule.rule_config.get("prerequisite")
+            prerequisite = (
+                DocumentClause.model_validate(prerequisite_data)
+                if prerequisite_data is not None
+                else None
+            )
+            applies = checks.evaluate(prerequisite) if prerequisite else True
+            if applies is False:
+                result.outcome, result.reason_code = "not_applicable", "CONDITION_NOT_MET"
+                result.message = "Warunek stosowania tej reguły nie został spełniony."
+                return result
+            matched = checks.evaluate(assertion) if applies else None
+        except (SchemaError, InvalidCustomPatternError):
+            return result
+        if matched is None:
+            result.outcome, result.reason_code = "unknown", "DOCUMENT_RULE_UNVERIFIED"
+            result.message = "Sprawdź zamaskowane lub nieczytelne fragmenty dokumentu."
+        elif matched:
+            result.outcome, result.reason_code = "pass", "DOCUMENT_RULE_SATISFIED"
+            result.message = f"{rule.name}: dokument spełnia wymaganie."
+        else:
+            result.outcome, result.reason_code = "fail", "DOCUMENT_RULE_FAILED"
+            result.message = (
+                rule.rule_config.get("message") or f"{rule.name}: dokument nie spełnia wymagania."
+            )
+        return result
+
+    @staticmethod
+    def _document_contains(
+        rule: ValidationRule, checks: DocumentChecks, result: RuleResult
+    ) -> RuleResult:
+        raw_phrase = rule.rule_config.get("phrase")
+        if not isinstance(raw_phrase, str) or not raw_phrase.strip():
+            return result
+        matched = checks.check(DocumentCheck(kind="phrase", value=raw_phrase, present=True))
+        if matched:
+            result.outcome, result.reason_code = "pass", "DOCUMENT_PHRASE_FOUND"
+            result.message = f"W odczytanej treści znaleziono frazę „{raw_phrase}”."
+        elif matched is None:
+            result.outcome, result.reason_code = "unknown", "DOCUMENT_PHRASE_UNVERIFIED"
+            result.message = (
+                f"Nie znaleziono frazy „{raw_phrase}” w odczytanej treści. "
+                "Sprawdź zamaskowane lub nieczytelne fragmenty dokumentu."
+            )
+        else:
+            result.outcome, result.reason_code = "fail", "DOCUMENT_PHRASE_MISSING"
+            result.message = (
+                rule.rule_config.get("message")
+                or f"W treści dokumentu brakuje frazy „{raw_phrase}”."
+            )
         return result
 
     @staticmethod
@@ -357,17 +448,69 @@ class RuleEngineService:
         return result
 
     @staticmethod
-    def _regex(rule: ValidationRule, fields: dict[str, Any], result: RuleResult) -> None:
-        pattern = rule.rule_config.get("pattern")
+    def _regex(
+        rule: ValidationRule,
+        fields: dict[str, Any],
+        observation: dict[str, Any],
+        result: RuleResult,
+        *,
+        pattern_key: str = "pattern",
+    ) -> None:
+        pattern = rule.rule_config.get(pattern_key)
         if not isinstance(pattern, str) or not pattern:
             return
-        compiled = re.compile(pattern)
         value = fields.get(rule.field_name or "")
-        if value is None:
-            result.outcome, result.reason_code = "unknown", "VALUE_UNAVAILABLE"
+        if pattern_key == "format_pattern" or rule.rule_config.get("regex_engine") == "re2":
+            value = observation.get("value") if observation else value
+            if observation.get("state") in {"missing", "empty"} or (
+                value is None or isinstance(value, bool) or value == ""
+            ):
+                result.outcome, result.reason_code = "unknown", "VALUE_UNAVAILABLE"
+                return
+            if len(str(value)) > MAX_VALUE_LENGTH:
+                result.outcome, result.reason_code = "unknown", "VALUE_TOO_LONG"
+                return
+            try:
+                compiled = compile_custom_pattern(pattern)
+            except InvalidCustomPatternError:
+                return
         else:
-            result.outcome = "pass" if compiled.fullmatch(str(value)) else "fail"
-            result.reason_code = "PATTERN_MATCH" if result.outcome == "pass" else "PATTERN_MISMATCH"
+            compiled = re.compile(pattern)
+            if value is None:
+                result.outcome, result.reason_code = "unknown", "VALUE_UNAVAILABLE"
+                return
+        result.outcome = "pass" if compiled.fullmatch(str(value)) else "fail"
+        result.reason_code = "PATTERN_MATCH" if result.outcome == "pass" else "PATTERN_MISMATCH"
+
+    def _required(
+        self,
+        rule: ValidationRule,
+        fields: dict[str, Any],
+        result: RuleResult,
+        observation: dict[str, Any] | None,
+    ) -> RuleResult:
+        invalid_message = result.message
+        self._required_presence(rule, fields, result, observation)
+        if result.outcome != "pass" or "format_pattern" not in rule.rule_config:
+            return result
+        if result.reason_code == "REDACTED_PRESENCE_CONFIRMED":
+            result.outcome, result.reason_code = "unknown", "MASKED_CONTENT_UNVERIFIABLE"
+            result.message = (
+                "Pole jest wypełnione, ale anonimizacja uniemożliwia sprawdzenie formatu."
+            )
+            return result
+
+        result.outcome, result.reason_code = "error", "INVALID_RULE_CONFIG"
+        self._regex(rule, fields, observation or {}, result, pattern_key="format_pattern")
+        format_message = (
+            rule.rule_config.get("message") if rule.rule_config.get("custom_message") else None
+        )
+        result.message = {
+            "pass": f"{rule.name}: pole jest wypełnione i ma prawidłowy format.",
+            "fail": format_message or f"{rule.name}: odczytana wartość ma nieprawidłowy format.",
+            "unknown": "Odczytana wartość wymaga ręcznej weryfikacji formatu.",
+        }.get(result.outcome, invalid_message)
+        return result
 
     @staticmethod
     def _date_range(rule: ValidationRule, fields: dict[str, Any], result: RuleResult) -> None:
@@ -390,8 +533,8 @@ class RuleEngineService:
                 "DATE_IN_RANGE" if result.outcome == "pass" else "DATE_OUT_OF_RANGE"
             )
 
-    def _required(
-        self,
+    @staticmethod
+    def _required_presence(
         rule: ValidationRule,
         fields: dict[str, Any],
         result: RuleResult,
@@ -427,6 +570,12 @@ class RuleEngineService:
             result.message = f"{rule.name}: potwierdzono obecność wymaganego elementu."
         elif result.outcome == "not_applicable":
             result.message = f"{rule.name}: kontrola nie dotyczy tego dokumentu."
+        elif (
+            result.outcome == "fail"
+            and rule.rule_config.get("custom_message")
+            and isinstance(message := rule.rule_config.get("message"), str)
+        ):
+            result.message = message
         elif result.reason_code in _REASON_MESSAGES:
             result.message = f"{rule.name}: {_REASON_MESSAGES[result.reason_code]}"
         elif result.outcome == "fail":

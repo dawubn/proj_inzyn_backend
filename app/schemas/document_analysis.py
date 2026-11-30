@@ -7,6 +7,7 @@ from pydantic import Field, computed_field
 from app.enums.analysis import AnalysisStatus, ProcessingStage
 from app.schemas.analysis_options import AnalysisOptions
 from app.schemas.common import OrmBase, TimestampSchema, UUIDSchema
+from app.schemas.custom_validation_profile import custom_document_type_name
 
 
 class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
@@ -40,6 +41,10 @@ class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
     @computed_field
     def options(self) -> AnalysisOptions:
         return AnalysisOptions.from_pipeline_params(self.pipeline_params)
+
+    @computed_field
+    def custom_document_type_name(self) -> str | None:
+        return custom_document_type_name(self.pipeline_params)
 
     @property
     def progress_percent(self) -> int:

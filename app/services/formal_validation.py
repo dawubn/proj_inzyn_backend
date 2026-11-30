@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import date
 from itertools import pairwise
@@ -11,6 +12,7 @@ from app.services.formal_catalog import EXTENDED_DOCUMENT_SPECS, FieldSpec
 from app.services.formal_context import MIN_WORD_CONFIDENCE, DocumentContext, OCRLine, reading_lines
 from app.services.formal_empty_fields import find_possible_empty_fields
 from app.services.formal_language import explicit_absence, has_affirmative_action
+from app.services.formal_redactions import REDACTION_LABEL_RE, canonical_redaction_label
 from app.services.formal_relations import extract_relation_dates
 
 _PL_TRANSLATION = str.maketrans("ąćęłńóśźżĄĆĘŁŃÓŚŹŻ", "acelnoszzACELNOSZZ")
@@ -26,13 +28,6 @@ _DATE_RE = re.compile(
     r"lipc\w*|sierp\w*|wrze\w*|pa[zź]dziernik\w*|listopad\w*|grud\w*)"
     r"\s+\d{4}(?:\s*r\.?)?"
     r")\b",
-    re.IGNORECASE,
-)
-_REDACTION_LABEL_RE = re.compile(
-    r"\[?\s*(?:utajni\w*|tajniono|ajniono)\s*[:.;]?\s*"
-    r"(?P<label>data|adres|imi[eę](?:\s*/\s*naz\w*)?|im|"
-    r"pesel|email|telefon|nip|regon|krs|numer dokumentu|numer rachunku|numer karty|numer kw|"
-    r"numer rejestracyjny|numer identyfikacyjny|podpis|zdj[eę]cie|kod|dane medyczne)\s*\]?",
     re.IGNORECASE,
 )
 
@@ -149,17 +144,10 @@ def extract_text_from_ocr_raw(raw: dict[str, Any] | None) -> str:
     return _text_from_known_keys(raw) or _text_from_words_per_page(raw) or _text_from_pages(raw)
 
 
-def _canonical_redaction_label(label: str) -> str:
-    normalized = normalize_search_text(label)
-    if normalized in {"im", "imie"} or normalized.startswith("imie naz"):
-        return "person"
-    return normalized
-
-
 def _find_redaction_labels(text: str) -> set[str]:
     return {
-        _canonical_redaction_label(match.group("label"))
-        for match in _REDACTION_LABEL_RE.finditer(text)
+        canonical_redaction_label(match.group("label"))
+        for match in REDACTION_LABEL_RE.finditer(text)
     }
 
 
@@ -174,8 +162,8 @@ def _find_date_candidates(text: str) -> list[str]:
                 continue
             seen.add(key)
             candidates.append(candidate)
-    for match in _REDACTION_LABEL_RE.finditer(text):
-        label = _canonical_redaction_label(match.group("label"))
+    for match in REDACTION_LABEL_RE.finditer(text):
+        label = canonical_redaction_label(match.group("label"))
         if label != "data":
             continue
         candidate = " ".join(match.group(0).split())
@@ -194,7 +182,7 @@ def _keyword_pattern(keyword: str) -> re.Pattern[str]:
     return re.compile(rf"\b{pattern}\b")
 
 
-EXTRACTOR_VERSION = "azure-formal-3.8"
+EXTRACTOR_VERSION = "azure-formal-3.10"
 _YEAR_DIGITS = 4
 _HEADER_LAST_LINE = 5
 _MIN_CLASSIFICATION_CUES = 2
@@ -250,12 +238,13 @@ _ALL_LABELS = [
     *_ROLE_LABELS.values(),
     _DATE_LABEL,
     r"\(?(?:czytelny |wlasnoreczny )?podpis(?:y|u|em)?",
-    r"strony(?: umowy)?",
+    r"strony(?: umowy)?" + _ROLE_VALUE_START,
     r"wynagrodzenie",
     r"postanowienia\w*",
     r"imie i nazwisko\w*",
     r"(?:zamieszk\w*|legitymuj\w*|oraz numerem|wnioski dowodowe)",
     r"(?:swiadek|swiadkowie|osoba kontaktowa|sporzadzil|autor|notariusz|tlumacz|kontakt)",
+    r"(?:(?:warunki|forma|sposob) platnosci|rachunek (?:do wplaty|bankowy)|tytul przelewu)",
 ]
 _INLINE_LABEL = re.compile(
     r"(?<!\w)(?:mocodawca|pelnomocnik|powod(?:ka)?|pozwany|pozwana|zamawiajacy|"
@@ -265,8 +254,11 @@ _INLINE_LABEL = re.compile(
     r"zadanie pozwu|uzasadnienie|podpis(?: mocodawcy)?)\s*:",
     re.IGNORECASE,
 )
-_PREFIX = r"^\s*(?:(?:§\s*)?\d+[.)]?\s+)?"
+_PREFIX = r"^\s*(?:(?:(?:§\s*)?\d+[.)]?|[a-z][.)])\s+)?"
 _PLACEHOLDER = re.compile(r"^[\s.,_\-\u2013\u2014\u2026:;\[\]()/]*$")
+_NAME_LABEL = r"(?:imie i nazwisko|nazwisko(?: i imie)?)"
+_SCOPE_CAPTION = re.compile(r"\bczynnosci\s+objete\s+(?:upowaznieniem|umocowaniem)\s*:?\s*$")
+_ROLE_PROSE = re.compile(r"(?:moze|musi|powinien|powinna|jest|nie|zobowiazuje sie)\b")
 _MONTHS = {
     "stycznia": 1,
     "lutego": 2,
@@ -332,14 +324,7 @@ def _observation(
 ) -> dict[str, Any]:
     # A low-confidence candidate is not sufficient to assert presence or absence.
     fragments = [part for line in lines for part in (line.fragments or (line,))]
-    if state != "masked" and any(
-        line.confidence is not None
-        and line.confidence < MIN_WORD_CONFIDENCE
-        and not _PLACEHOLDER.fullmatch(line.text)
-        and not _mask_only_fragment(line.text)
-        and not re.fullmatch(r"[\[\]\s]*(?:UTAJN\w*|TUTAJN\w*)[\[\]\s]*", line.text, re.I)
-        for line in fragments
-    ):
+    if state != "masked" and any(_uncertain_content(line) for line in fragments):
         state, reason = "unknown", "LOW_OCR_CONFIDENCE"
     return {
         "state": state,
@@ -349,10 +334,24 @@ def _observation(
     }
 
 
-def _mask_only_fragment(text: str) -> bool:
-    if not _REDACTION_LABEL_RE.search(text):
+def _uncertain_content(line: OCRLine) -> bool:
+    if line.confidence is None or line.confidence >= MIN_WORD_CONFIDENCE:
         return False
-    remainder = _REDACTION_LABEL_RE.sub("", text)
+    if _PLACEHOLDER.fullmatch(line.text) or _mask_only_fragment(line.text):
+        return False
+    words = line.words or ((line.text, line.confidence),)
+    return any(
+        confidence < MIN_WORD_CONFIDENCE
+        and (not word or any(character.isalnum() for character in word))
+        and not re.fullmatch(r"[\[\]\s:;.]*(?:UTAJN\w*|TUTAJN\w*)[\[\]\s:;.]*", word, re.I)
+        for word, confidence in words
+    )
+
+
+def _mask_only_fragment(text: str) -> bool:
+    if not REDACTION_LABEL_RE.search(text):
+        return False
+    remainder = REDACTION_LABEL_RE.sub("", text)
     remainder = re.sub(r"\b(?:UTAJN\w*|TUTAJN\w*)\b", "", remainder, flags=re.I)
     return not re.search(r"[^\W\d_]{2,}", remainder)
 
@@ -361,7 +360,7 @@ def _only_masks_have_uncertain_ocr(context: DocumentContext, raw: dict[str, Any]
     """Poor recognition of generated masks is not unreadable document prose."""
     if set(context.limitations) != {"LOW_OCR_CONFIDENCE"}:
         return False
-    masks = [match.span() for match in _REDACTION_LABEL_RE.finditer(context.text)]
+    masks = [match.span() for match in REDACTION_LABEL_RE.finditer(context.text)]
     uncertain = [
         word
         for page in (raw or {}).get("pages") or []
@@ -395,29 +394,78 @@ def _best(candidates: list[dict[str, Any]], context: DocumentContext) -> dict[st
     return min(candidates, key=lambda item: priority.get(item["state"], 5))
 
 
-def _block(context: DocumentContext, index: int, start: int) -> tuple[str, list[OCRLine]]:
+def _aligned_line(anchor: OCRLine, candidate: OCRLine) -> bool:
+    if not anchor.polygon or not candidate.polygon:
+        return True
+    left, right = min(anchor.polygon[::2]), max(anchor.polygon[::2])
+    top, bottom = min(anchor.polygon[1::2]), max(anchor.polygon[1::2])
+    current_left, current_top = min(candidate.polygon[::2]), min(candidate.polygon[1::2])
+    height = max(bottom - top, max(candidate.polygon[1::2]) - current_top)
+    if abs(current_left - left) <= 4 * height:
+        return True
+    return (
+        bool(_PLACEHOLDER.fullmatch(candidate.text))
+        and current_left >= right
+        and _same_visual_row(anchor, candidate)
+    )
+
+
+def _same_visual_row(left: OCRLine, right: OCRLine) -> bool:
+    if not left.polygon or not right.polygon:
+        return False
+    return max(min(left.polygon[1::2]), min(right.polygon[1::2])) < min(
+        max(left.polygon[1::2]), max(right.polygon[1::2])
+    )
+
+
+def _column_lines(context: DocumentContext, index: int) -> Iterator[OCRLine]:
+    anchor = context.lines[index]
+    for line in context.lines[index + 1 :]:
+        if line.page != anchor.page:
+            break
+        # A merged visual row can contain a fragment from the neighboring column.
+        if len(line.fragments) > 1 and line.text == " ".join(part.text for part in line.fragments):
+            aligned = [part for part in line.fragments if _aligned_line(anchor, part)]
+            if len(aligned) != len(line.fragments):
+                yield from aligned
+                continue
+        if _aligned_line(anchor, line):
+            yield line
+
+
+def _close_below(anchor: OCRLine, following: OCRLine, *, mask_can_overlap: bool = False) -> bool:
+    if not anchor.polygon or not following.polygon:
+        return True
+    top, bottom = min(anchor.polygon[1::2]), max(anchor.polygon[1::2])
+    following_top = min(following.polygon[1::2])
+    height, gap = bottom - top, following_top - bottom
+    return 0 <= gap <= 2 * height or (
+        mask_can_overlap and top < following_top < bottom and _mask_only_fragment(following.text)
+    )
+
+
+def _block(
+    context: DocumentContext, index: int, start: int, *, role_identity: bool = False
+) -> tuple[str, list[OCRLine]]:
     line = context.lines[index]
     value = line.text[start:].strip()
     evidence = [line]
     # Never consume another field, another page, or text below an explicit blank.
     if value or index + 1 >= len(context.lines):
         return value, evidence
-    following = context.lines[index + 1]
+    neighbors = _column_lines(context, index) if role_identity else iter(context.lines[index + 1 :])
+    following = next(neighbors, None)
+    if following is None or following.page != line.page:
+        return value, evidence
     if normalize_search_text(following.text) in {"umowy", "pelnomocnictwa", "umocowania"}:
         evidence.append(following)
-        if index + 2 >= len(context.lines):
+        following = next(neighbors, None)
+        if following is None or following.page != line.page:
             return value, evidence
-        following = context.lines[index + 2]
-    if following.page != line.page or _is_label(following.text):
+    name = _label_match(_NAME_LABEL, following.text) if role_identity else None
+    if (_is_label(following.text) and not name) or not _close_below(line, following):
         return value, evidence
-    if line.polygon and following.polygon:
-        height = max(line.polygon[1::2]) - min(line.polygon[1::2])
-        gap = min(following.polygon[1::2]) - max(line.polygon[1::2])
-        # Same-row pieces close enough to belong together were already joined.
-        # A remaining same-row piece is a different column, not this value.
-        if gap < 0 or gap > max(height * 2, 0):
-            return value, evidence
-    return following.text.strip(), [*evidence, following]
+    return following.text[name.end() if name else 0 :].strip(), [*evidence, following]
 
 
 def _field(
@@ -430,6 +478,7 @@ def _field(
         if caption and normalize_search_text(line.text) == caption
     ]
     scope_field = pattern == _FIELD_LABELS["has_authorization_scope_section"]
+    role_identity = pattern in (_ROLE_LABELS["principal"], _ROLE_LABELS["attorney"])
     scope_heading = r"zakres (?:pelnomocnictwa|umocowania)"
     explicit_scope = scope_field and any(
         _label_match(scope_heading, line.text) for line in context.lines
@@ -446,18 +495,16 @@ def _field(
         if pattern in _ROLE_LABELS.values() and (
             _role_in_signature_section(context, index)
             or (not line.text[match.end() :].strip() and _above_signature(context, index))
+            or (
+                role_identity
+                and ":" not in match.group()
+                and _ROLE_PROSE.match(normalize_text(line.text[match.end() :]))
+            )
         ):
             continue
-        value, evidence = _block(context, index, match.end())
-        if (
-            scope_field
-            and index + 1 < len(context.lines)
-            and _scope_continuation(context, index + 1)
-        ):
-            following = context.lines[index + 1]
-            if following not in evidence:
-                value += " " + following.text
-                evidence.append(following)
+        value, evidence = _block(context, index, match.end(), role_identity=role_identity)
+        if scope_field:
+            value = _scope_value(context, index, value, evidence)
         if pattern == _FIELD_LABELS["has_attorney_section"] and re.search(
             r"udzielam pelnomocnictwa", normalize_text(line.text)
         ):
@@ -473,7 +520,11 @@ def _field(
             value, pattern in _ROLE_LABELS.values(), min_words, allow_redacted_context
         )
         if scope_field and state == "present" and not has_affirmative_action(value):
-            state, reason = "unknown", "SCOPE_NOT_ESTABLISHED"
+            state, reason = (
+                ("empty", "EMPTY_FIELD")
+                if _SCOPE_CAPTION.search(normalize_text(value))
+                else ("unknown", "SCOPE_NOT_ESTABLISHED")
+            )
         candidates.append(_observation(state, reason, evidence, value or None))
     return _best(candidates, context)
 
@@ -497,6 +548,27 @@ def _scope_continuation(context: DocumentContext, index: int) -> bool:
     return 0 <= gap <= height * 2
 
 
+def _scope_value(context: DocumentContext, index: int, value: str, evidence: list[OCRLine]) -> str:
+    if index + 1 < len(context.lines) and _scope_continuation(context, index + 1):
+        following = context.lines[index + 1]
+        if following not in evidence:
+            evidence.append(following)
+            value += " " + following.text
+    if not _SCOPE_CAPTION.search(normalize_text(value)):
+        return value
+    continuation = next(
+        (line for line in _column_lines(context, index) if line not in evidence), None
+    )
+    if (
+        continuation
+        and _close_below(evidence[-1], continuation)
+        and has_affirmative_action(continuation.text)
+    ):
+        evidence.append(continuation)
+        return value + " " + continuation.text
+    return value
+
+
 def _value_state(
     value: str, identity: bool, min_words: int, allow_redacted_context: bool
 ) -> tuple[str, str]:
@@ -514,7 +586,7 @@ def _value_state(
         return "unknown", "INSUFFICIENT_VALUE"
     if labels and not (
         allow_redacted_context
-        and len(normalize_search_text(_REDACTION_LABEL_RE.sub("", value)).split()) >= min_words
+        and len(normalize_search_text(REDACTION_LABEL_RE.sub("", value)).split()) >= min_words
     ):
         return (
             ("unknown", "INSUFFICIENT_VALUE")
@@ -774,6 +846,32 @@ _AMOUNT_VALUE = re.compile(
     re.I,
 )
 _UNSTRUCTURED_TYPES = {DocumentType.PATENT}
+_PAGE_SECTION_FIELDS = {"has_invention_description", "has_patent_claims", "has_patent_abstract"}
+_CATALOG_HEADINGS = {
+    "has_candidate": {"dane osobowe"},
+    "has_contact": {"dane kontaktowe", "kontakt", "contact"},
+    "has_data_consent": {"klauzula", "klauzula rekrutacyjna", "klauzula informacyjna"},
+    "has_invention_description": {"opis", "opis wynalazku", "description"},
+}
+_COMPANY_FORM = re.compile(r"\b(?:sp\.?\s+z\s+o\.?\s*o\.?|sp\.?\s+k\.?|s\.?a\.?)\W*$", re.I)
+_MIN_RELIABLE_COMPANY_WORDS = 2
+_ENTRY_PERIOD = re.compile(r"\d{4}\s*[-\u2013]\s*(?:\d{4}|obecnie)", re.I)
+_RELATIVE_DEADLINE = re.compile(r"\b[1-9]\d*\s*(?:dni|dzien|tygod\w*|miesi\w*)\b")
+
+
+def _corroborated_company(value: str, label: re.Match[str], lines: list[OCRLine]) -> bool:
+    company_form = _COMPANY_FORM.search(value)
+    if company_form is None:
+        return False
+    trusted = {
+        normalize_search_text(word)
+        for line in lines
+        for word, confidence in line.words
+        if confidence >= MIN_WORD_CONFIDENCE
+    }
+    label_words = set(normalize_search_text(label.group()).split())
+    name_words = set(re.findall(r"[^\W\d_]{2,}", normalize_text(value[: company_form.start()])))
+    return label_words <= trusted and len(name_words & trusted) >= _MIN_RELIABLE_COMPANY_WORDS
 
 
 def _catalog_context(context: DocumentContext, specs: tuple[FieldSpec, ...]) -> DocumentContext:
@@ -806,33 +904,71 @@ def _catalog_context(context: DocumentContext, specs: tuple[FieldSpec, ...]) -> 
 
 
 def _catalog_block(
-    context: DocumentContext, index: int, start: int, specs: tuple[FieldSpec, ...]
+    context: DocumentContext, index: int, start: int, spec: FieldSpec, specs: tuple[FieldSpec, ...]
 ) -> tuple[str, list[OCRLine], bool]:
     line = context.lines[index]
     value, evidence = line.text[start:].strip(), [line]
     if value or index + 1 == len(context.lines):
         return value, evidence, False
-    following = context.lines[index + 1]
-    if following.page != line.page:
+    # Standalone patent-section titles can be centered above a left-aligned page body.
+    neighbors = (
+        iter(context.lines[index + 1 :])
+        if spec.key in _PAGE_SECTION_FIELDS
+        else _column_lines(context, index)
+    )
+    following = next(neighbors, None)
+    if following is None or following.page != line.page:
         return "", evidence, True
     if any(_catalog_match(spec, following.text) for spec in specs) or _is_label(following.text):
-        return "", evidence, False
+        peer = context.lines[index + 1]
+        ambiguous_identity = (
+            spec.kind == "identity"
+            and peer.page == line.page
+            and _same_visual_row(line, peer)
+            and not _aligned_line(line, peer)
+            and not any(_catalog_match(field_spec, peer.text) for field_spec in specs)
+            and not _is_label(peer.text)
+        )
+        return "", evidence, ambiguous_identity
     if line.polygon and following.polygon:
-        height = max(line.polygon[1::2]) - min(line.polygon[1::2])
-        gap = min(following.polygon[1::2]) - max(line.polygon[1::2])
         # Dotted blanks can be far to the right. They prove an empty field,
         # unlike a distant name/number that could belong to another column.
         same_row_blank = (
             _PLACEHOLDER.fullmatch(following.text)
             and min(following.polygon[::2]) >= max(line.polygon[::2])
-            and min(max(line.polygon[1::2]), max(following.polygon[1::2]))
-            > max(min(line.polygon[1::2]), min(following.polygon[1::2]))
+            and _same_visual_row(line, following)
         )
         if same_row_blank:
             return following.text, [line, following], False
-        if not 0 <= gap <= height * 2:
+        if not _close_below(line, following, mask_can_overlap=True):
             return "", evidence, True
-    return following.text.strip(), [line, following], False
+    value = following.text.strip()
+    evidence.append(following)
+    # A CV entry often starts with a line that contains only an employment period.
+    if spec.kind == "section" and _ENTRY_PERIOD.fullmatch(value):
+        body = _entry_body(neighbors, following, specs)
+        if body:
+            value += " " + body.text
+            evidence.append(body)
+    return value, evidence, False
+
+
+def _entry_body(
+    neighbors: Iterator[OCRLine], previous: OCRLine, specs: tuple[FieldSpec, ...]
+) -> OCRLine | None:
+    # A title can overlap a redaction. A nearby readable description can
+    # still prove the entry contains substance.
+    for _, line in zip(range(2), neighbors, strict=False):
+        if (
+            not _close_below(previous, line)
+            or any(_catalog_match(spec, line.text) for spec in specs)
+            or _is_label(line.text)
+        ):
+            break
+        if not _uncertain_content(line):
+            return line
+        previous = line
+    return None
 
 
 def _catalog_match(spec: FieldSpec, text: str) -> re.Match[str] | None:
@@ -841,7 +977,9 @@ def _catalog_match(spec: FieldSpec, text: str) -> re.Match[str] | None:
     return _label_match(rf"(?:{spec.pattern})(?:\s*/\s*(?:{spec.pattern}))*", text)
 
 
-def _catalog_date(value: str) -> tuple[str, str]:
+def _catalog_date(value: str, *, allow_relative: bool = False) -> tuple[str, str]:
+    if allow_relative and _RELATIVE_DEADLINE.search(normalize_text(value)):
+        return "present", "VALUE_FOUND"
     dates = [_parse_date(match.group()) for match in _DATE_RE.finditer(value)]
     if dates:
         if None in dates:
@@ -866,8 +1004,8 @@ def _catalog_value(spec: FieldSpec, value: str) -> tuple[str, str]:
 
 def _catalog_readable_value(spec: FieldSpec, value: str) -> tuple[str, str]:
     text = normalize_text(value).strip()
-    if spec.kind == "date":
-        return _catalog_date(value)
+    if spec.kind in {"date", "deadline"}:
+        return _catalog_date(value, allow_relative=spec.kind == "deadline")
     if spec.kind in {"amount", "tax"}:
         if _AMOUNT_VALUE.fullmatch(text) or (
             spec.kind == "tax"
@@ -894,13 +1032,14 @@ def _catalog_field(
     context: DocumentContext, spec: FieldSpec, specs: tuple[FieldSpec, ...]
 ) -> dict[str, Any]:
     if spec.kind == "signature":
-        return _observation("unknown", "SIGNATURE_REQUIRES_VISUAL_REVIEW", [])
+        return _signature(context)
     candidates = []
+    containers = []
     for index, line in enumerate(context.lines):
         match = _catalog_match(spec, line.text)
         if not match:
             continue
-        value, evidence, uncertain_layout = _catalog_block(context, index, match.end(), specs)
+        value, evidence, uncertain_layout = _catalog_block(context, index, match.end(), spec, specs)
         state, reason = _catalog_value(spec, value)
         if spec.key == "has_invoice_items" and (not value or reason == "TABLE_CONTENT_UNVERIFIED"):
             item = _invoice_description(context, line, specs)
@@ -911,7 +1050,20 @@ def _catalog_field(
                 state, reason, uncertain_layout = "unknown", "TABLE_CONTENT_UNVERIFIED", False
         if uncertain_layout:
             state, reason = "unknown", "FIELD_LAYOUT_UNCERTAIN"
-        candidates.append(_observation(state, reason, evidence, value or None))
+        observation = _observation(state, reason, evidence, value or None)
+        if (
+            spec.key in {"has_seller", "has_buyer"}
+            and state == "present"
+            and observation["reason_code"] == "LOW_OCR_CONFIDENCE"
+            and _corroborated_company(value, match, evidence)
+        ):
+            # Reliable words prove the company field is populated. Keep exact spelling uncertain.
+            observation.update(state="present", reason_code="VALUE_FOUND", value=None)
+        if normalize_search_text(line.text) in _CATALOG_HEADINGS.get(spec.key, set()):
+            containers.append(observation)
+        else:
+            candidates.append(observation)
+    candidates = candidates or containers
     result = _best(candidates, context)
     dates = {
         _parse_date(match.group())
@@ -1036,6 +1188,9 @@ class FormalDocumentExtractor:
             "ocr_limitations": context.limitations,
             "date_candidates": _find_date_candidates(context.text)[:5],
             "redaction_labels": sorted(_find_redaction_labels(context.text)),
+            "only_masks_have_low_ocr_confidence": _only_masks_have_uncertain_ocr(
+                context, raw_ocr_result
+            ),
             "detected_sections": sorted(
                 key
                 for key, item in observations.items()

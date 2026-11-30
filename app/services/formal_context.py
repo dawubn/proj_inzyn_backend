@@ -34,10 +34,10 @@ def _overlaps(left: dict[str, Any], right: dict[str, Any]) -> bool:
     )
 
 
-def _line_confidence(
+def _line_words(
     page: dict[str, Any], spans: list[dict[str, Any]], polygon: list[float]
-) -> float | None:
-    confidences = []
+) -> tuple[tuple[str, float], ...]:
+    words = []
     for word in page.get("words") or []:
         span = word.get("span") or {}
         belongs = any(_overlaps(span, item) for item in spans)
@@ -49,8 +49,8 @@ def _line_confidence(
                 min(polygon[1::2]) <= y <= max(polygon[1::2])
             )
         if belongs and isinstance(word.get("confidence"), int | float):
-            confidences.append(float(word["confidence"]))
-    return min(confidences) if confidences else None
+            words.append((str(word.get("content") or word.get("text") or ""), word["confidence"]))
+    return tuple(words)
 
 
 @dataclass(frozen=True)
@@ -64,6 +64,7 @@ class OCRLine:
     page_width: float | None = None
     page_height: float | None = None
     fragments: tuple[OCRLine, ...] = ()
+    words: tuple[tuple[str, float], ...] = ()
 
     def evidence(self) -> dict[str, Any]:
         return {
@@ -135,6 +136,7 @@ def reading_lines(lines: list[OCRLine]) -> list[OCRLine]:
                     first.page_width,
                     first.page_height,
                     tuple(group),
+                    tuple(word for item in group for word in item.words),
                 )
             )
     return result
@@ -176,7 +178,8 @@ class DocumentContext:
                     continue
                 spans = line.get("spans") or []
                 polygon = _polygon(line.get("polygon"))
-                confidence = _line_confidence(page, spans, polygon)
+                words = _line_words(page, spans, polygon)
+                confidence = min((confidence for _, confidence in words), default=None)
                 if confidence is not None and confidence < MIN_WORD_CONFIDENCE:
                     limitations.append("LOW_OCR_CONFIDENCE")
                 lines.append(
@@ -189,6 +192,7 @@ class DocumentContext:
                         page.get("unit"),
                         page.get("width"),
                         page.get("height"),
+                        words=words,
                     )
                 )
             if len(lines) == first_line_index:
