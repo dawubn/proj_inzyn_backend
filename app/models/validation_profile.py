@@ -33,7 +33,7 @@ class ValidationProfile(BaseModel):
             "owner_id",
             "name",
             unique=True,
-            postgresql_where=sa.text("owner_id IS NOT NULL"),
+            postgresql_where=sa.text("owner_id IS NOT NULL AND is_active"),
         ),
     )
 

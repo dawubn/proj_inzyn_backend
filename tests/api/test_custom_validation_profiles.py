@@ -6,12 +6,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 from httpx import AsyncClient, MockTransport, Request, Response
 from openai import AsyncOpenAI
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.enums.document import DocumentType
 from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
+from app.models.validation_profile import ValidationProfile
 from app.models.validation_rule import ValidationRule
 from app.schemas.custom_validation_profile import PROFILE_SNAPSHOT_PARAM
 from app.services import validation_rule_generation
@@ -41,7 +43,9 @@ def _profile() -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_custom_profiles_are_private_and_archiving_removes_the_choice(client: AsyncClient):
+async def test_deleting_a_private_profile_removes_its_rules_and_frees_its_name(
+    client: AsyncClient, db_session: AsyncSession
+):
     assert (await client.get(f"{ROOT}/custom")).status_code == 401
     await _login(client, "profiles_owner@example.com")
     saved = await client.post(f"{ROOT}/custom", json=_profile())
@@ -63,9 +67,37 @@ async def test_custom_profiles_are_private_and_archiving_removes_the_choice(clie
     await _login(client, "profiles_owner@example.com")
     assert (await client.delete(f"{ROOT}/custom/{profile_id}")).status_code == 204
     assert (await client.get(f"{ROOT}/custom")).json() == []
+    deleted_id = uuid.UUID(profile_id)
+    assert await db_session.get(ValidationProfile, deleted_id) is None
+    remaining = await db_session.scalars(
+        select(ValidationRule.id).where(ValidationRule.profile_id == deleted_id)
+    )
+    assert remaining.all() == []
+    recreated = await client.post(f"{ROOT}/custom", json=_profile())
+    assert recreated.status_code == 201, recreated.text
+    assert recreated.json()["id"] != profile_id
 
     await _login(client, "profiles_other@example.com")
     assert (await client.post(f"{ROOT}/custom", json=_profile())).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_a_previously_archived_profile_does_not_reserve_its_name(
+    client: AsyncClient, db_session: AsyncSession
+):
+    await _login(client, "profiles_archived@example.com")
+    saved = await client.post(f"{ROOT}/custom", json=_profile())
+    assert saved.status_code == 201, saved.text
+    profile = await db_session.get(ValidationProfile, uuid.UUID(saved.json()["id"]))
+    assert profile is not None
+    profile.is_active = False
+    await db_session.flush()
+
+    recreated = await client.post(f"{ROOT}/custom", json=_profile())
+    assert recreated.status_code == 201, recreated.text
+    assert [item["id"] for item in (await client.get(f"{ROOT}/custom")).json()] == [
+        recreated.json()["id"]
+    ]
 
 
 @pytest.mark.asyncio
@@ -153,7 +185,7 @@ async def test_generation_and_manual_test_return_deterministic_results(
 
 
 @pytest.mark.asyncio
-async def test_queued_analysis_uses_profile_snapshot_after_edit_and_archive(
+async def test_queued_analysis_uses_profile_snapshot_after_edit_and_delete(
     client: AsyncClient, db_session: AsyncSession
 ):
     await _login(client, "profiles_snapshots@example.com")

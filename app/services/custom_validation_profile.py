@@ -370,10 +370,9 @@ class CustomValidationProfileService:
         await self._flush()
         return _response(profile)
 
-    async def archive(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> None:
+    async def delete(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> None:
         profile = await self._get(profile_id, owner_id, lock=True)
-        profile.is_active = False
-        await self._flush()
+        await self._repo.delete(profile)
 
     async def snapshot(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> ProfileSnapshot:
         profile = await self._get(profile_id, owner_id)

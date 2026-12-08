@@ -83,12 +83,12 @@ async def update_custom_profile(
 
 
 @router.delete("/custom/{profile_id}", status_code=status.HTTP_204_NO_CONTENT)  # type: ignore[misc]
-async def archive_custom_profile(
+async def delete_custom_profile(
     profile_id: uuid.UUID,
     user: User = Depends(get_current_user),
     svc: CustomValidationProfileService = Depends(_custom_service),
 ) -> Response:
-    await svc.archive(profile_id, user.id)
+    await svc.delete(profile_id, user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
