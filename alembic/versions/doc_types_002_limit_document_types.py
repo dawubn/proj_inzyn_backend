@@ -60,7 +60,8 @@ def upgrade() -> None:
     profiles = sa.table("validation_profiles", sa.column("document_type"))
     # "application" used to mean a request to an authority and now means a job application.
     dropped = ("application",)
-    op.drop_constraint("ck_documents_document_type", "documents", type_="check")
+    # Some local databases lost this constraint, so drop it only if it is there.
+    op.execute("ALTER TABLE documents DROP CONSTRAINT IF EXISTS ck_documents_document_type")
     op.execute(
         documents.update()
         .where(
@@ -91,7 +92,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     documents = sa.table("documents", sa.column("document_type"))
-    op.drop_constraint("ck_documents_document_type", "documents", type_="check")
+    # Some local databases lost this constraint, so drop it only if it is there.
+    op.execute("ALTER TABLE documents DROP CONSTRAINT IF EXISTS ck_documents_document_type")
     op.execute(
         documents.update()
         .where(documents.c.document_type == "demand_letter")

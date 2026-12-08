@@ -23,7 +23,10 @@ def upgrade() -> None:
         ["id"],
         ondelete="CASCADE",
     )
-    op.drop_constraint("uq_validation_profiles_name", "validation_profiles", type_="unique")
+    # Some local databases lost this constraint, so drop it only if it is there.
+    op.execute(
+        "ALTER TABLE validation_profiles DROP CONSTRAINT IF EXISTS uq_validation_profiles_name"
+    )
     op.create_index(
         "uq_validation_profiles_system_name",
         "validation_profiles",
