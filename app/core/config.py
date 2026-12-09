@@ -114,6 +114,7 @@ class Settings(BaseSettings):
     # match deployments that exist in the Azure OpenAI resource.
     AZURE_OPENAI_MODELS: list[str] = ["gpt-4.1"]
     AZURE_OPENAI_DEFAULT_MODEL: str = "gpt-4.1"
+    AZURE_OPENAI_RULE_GENERATION_MODEL: str | None = None
 
     # File storage
     STORAGE_PATH: str = "/app/storage"

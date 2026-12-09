@@ -287,6 +287,7 @@ async def trigger_legal_analysis(  # noqa: PLR0913 - FastAPI dependencies
     document_id: uuid.UUID | None = Query(None),
     file: UploadFile | None = File(None),
     options: AnalysisOptions = Depends(_analysis_options),
+    validation_profile_id: uuid.UUID | None = Query(None),
     current_user: User = Depends(get_current_user),
     doc_svc: DocumentService = Depends(_document_service),
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
@@ -296,13 +297,18 @@ async def trigger_legal_analysis(  # noqa: PLR0913 - FastAPI dependencies
     Without the option parameters the full pipeline runs: all kinds of personal data
     are masked and the legal analysis uses the default AI model.
     """
+    if validation_profile_id is not None and document_id is None:
+        raise ValidationError("Upload the document before choosing a custom profile.")
+
     doc_id = await _get_or_upload_document(
         document_id,
         file,
         current_user,
         doc_svc,
     )
-    analysis = await analysis_svc.trigger_legal_analysis(doc_id, current_user.id, options)
+    analysis = await analysis_svc.trigger_legal_analysis(
+        doc_id, current_user.id, options, validation_profile_id=validation_profile_id
+    )
     return await _trigger_response(analysis, analysis_svc)
 
 

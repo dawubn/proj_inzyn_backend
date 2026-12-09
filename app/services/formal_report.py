@@ -49,17 +49,24 @@ def resolve_document_type(
 
 
 class FormalValidationService:
-    def build_report(
+    def build_report(  # noqa: PLR0913 - optional custom rule results use their own extraction context
         self,
         rules: list[ValidationRule],
         fields: dict[str, Any],
         profile_name: str | None,
         document_type: DocumentType,
+        *,
+        include_relations: bool = True,
+        rule_results: list[RuleResult] | None = None,
     ) -> tuple[list[ValidationIssue], dict[str, Any]]:
-        if profile_name and any(rule.is_active for rule in rules):
+        if include_relations and profile_name and any(rule.is_active for rule in rules):
             rules = [*rules, *relation_rules(document_type, fields)]
-        results = RuleEngineService().evaluate(rules, fields)
-        available = bool(profile_name and any(rule.is_active for rule in rules))
+        results = (
+            list(rule_results)
+            if rule_results is not None
+            else RuleEngineService().evaluate(rules, fields)
+        )
+        available = bool(profile_name and results)
         if not fields.get("has_text"):
             results.insert(
                 0,
@@ -95,22 +102,25 @@ class FormalValidationService:
             unknown_type = document_type == DocumentType.UNKNOWN
             if unknown_type:
                 summary["validation_status"] = "type_required"
+                reason = "DOCUMENT_TYPE_UNCERTAIN"
+                message = (
+                    "Nie udało się pewnie ustalić rodzaju dokumentu. "
+                    "Wybierz jego typ i uruchom analizę ponownie."
+                )
+            else:
+                reason = "UNSUPPORTED_PROFILE"
+                message = (
+                    "Brak aktywnego profilu walidacji dla tego typu dokumentu. "
+                    "Kompletność nie została oceniona."
+                )
             issues.append(
                 ValidationIssue(
                     rule_name="Formal validation profile",
                     field_name="document_type",
                     severity=ValidationSeverity.WARNING,
-                    message=(
-                        "Nie udało się pewnie ustalić rodzaju dokumentu. "
-                        "Wybierz jego typ i uruchom analizę ponownie."
-                        if unknown_type
-                        else "Brak aktywnego profilu walidacji dla tego typu dokumentu. "
-                        "Kompletność nie została oceniona."
-                    ),
+                    message=message,
                     details={
-                        "reason_code": (
-                            "DOCUMENT_TYPE_UNCERTAIN" if unknown_type else "UNSUPPORTED_PROFILE"
-                        ),
+                        "reason_code": reason,
                         "outcome": "unknown",
                         "document_type": document_type.value,
                     },

@@ -80,7 +80,7 @@ EXTENDED_DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
             f(
                 "data_consent",
                 "Zgoda na przetwarzanie danych",
-                r"klauzula|zgoda na przetwarzanie|wyrazam zgode",
+                r"klauzula(?: rekrutacyjna| informacyjna)?|zgoda na przetwarzanie|wyrazam zgode",
                 kind="section",
                 advisory=True,
             ),
@@ -161,7 +161,8 @@ EXTENDED_DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
             f(
                 "invention_description",
                 "Opis wynalazku",
-                r"opis(?: wynalazku)?|description",
+                r"opis(?: wynalazku)?|description|dziedzina techniki|stan techniki(?: i problem)?"
+                r"|istota rozwiazania|przyklad wykonania(?: wynalazku)?",
                 kind="section",
             ),
             f(
@@ -183,6 +184,7 @@ EXTENDED_DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
                 "Numer zgłoszenia lub publikacji",
                 r"numer (?:zgloszenia|publikacji|patentu)|application number|publication number",
                 kind="identifier",
+                masks=("numer dokumentu", "numer identyfikacyjny"),
                 advisory=True,
             ),
         ),
@@ -217,6 +219,8 @@ EXTENDED_DOCUMENT_SPECS: dict[DocumentType, DocumentSpec] = {
                 "payment_deadline",
                 "Termin zapłaty",
                 r"termin(?: zaplaty)?|payment deadline|deadline",
+                kind="deadline",
+                masks=("data",),
                 min_words=1,
             ),
             f(

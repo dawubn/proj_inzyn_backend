@@ -9,7 +9,10 @@ from app.enums.document import DocumentStatus
 from app.models.document_analysis import DocumentAnalysis
 from app.repositories.document import DocumentRepository
 from app.repositories.document_analysis import DocumentAnalysisRepository
+from app.repositories.validation_profile import ValidationProfileRepository
 from app.schemas.analysis_options import OPTIONS_PARAM, AnalysisOptions
+from app.schemas.custom_validation_profile import PROFILE_SNAPSHOT_PARAM
+from app.services.custom_validation_profile import CustomValidationProfileService
 
 logger = structlog.get_logger(__name__)
 
@@ -38,6 +41,8 @@ class DocumentAnalysisService:
         owner_id: uuid.UUID,
         pipeline: str,
         options: AnalysisOptions | None = None,
+        *,
+        validation_profile_id: uuid.UUID | None = None,
     ) -> DocumentAnalysis:
         """Persist a waiting processing request without publishing a Celery task."""
         if pipeline not in SUPPORTED_PIPELINES:
@@ -49,12 +54,20 @@ class DocumentAnalysisService:
         if not doc or doc.owner_id != owner_id:
             raise NotFoundError("Document not found")
 
+        params = {OPTIONS_PARAM: options.model_dump(mode="json")} if options else {}
+        if validation_profile_id:
+            profiles = CustomValidationProfileService(
+                ValidationProfileRepository(self._analyses.session)
+            )
+            snapshot = await profiles.snapshot(validation_profile_id, owner_id)
+            params[PROFILE_SNAPSHOT_PARAM] = snapshot.model_dump(mode="json")
+
         analysis = DocumentAnalysis(
             document_id=document_id,
             owner_id=owner_id,
             status=AnalysisStatus.QUEUED,
             pipeline=pipeline,
-            pipeline_params=({OPTIONS_PARAM: options.model_dump(mode="json")} if options else {}),
+            pipeline_params=params,
             queued_at=datetime.now(UTC),
         )
         analysis = await self._analyses.create(analysis)
@@ -102,8 +115,16 @@ class DocumentAnalysisService:
         document_id: uuid.UUID,
         owner_id: uuid.UUID,
         options: AnalysisOptions | None = None,
+        *,
+        validation_profile_id: uuid.UUID | None = None,
     ) -> DocumentAnalysis:
-        return await self.enqueue(document_id, owner_id, "legal_analysis", options)
+        return await self.enqueue(
+            document_id,
+            owner_id,
+            "legal_analysis",
+            options,
+            validation_profile_id=validation_profile_id,
+        )
 
     async def get_or_raise(
         self,

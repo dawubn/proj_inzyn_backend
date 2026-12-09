@@ -16,7 +16,8 @@ _ABSENCE = re.compile(
 )
 _ACTION = re.compile(
     r"\b(?:reprezent\w*|odbior\w*|odbier\w*|sklad\w*|zlozen\w*|prowadzen\w*|"
-    r"zawar\w*|podpis\w*|zakup\w*|sprzedaz\w*|czynnosci\s+\w+)"
+    r"zawar\w*|podpis\w*|zakup\w*|sprzedaz\w*|"
+    r"czynnosci\s+(?:prawn\w*|procesow\w*|administracyjn\w*))"
 )
 _NEGATION = re.compile(r"\b(?:nie(?!\s+tylko\b)|bez\s+(?:prawa|uprawnien)|zakaz\w*)\b")
 _POSTPOSED_PROHIBITION = re.compile(
