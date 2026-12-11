@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-from .support.backend import BackendClient
+from .support.backend import BackendClient, FailureGuard
 from .support.models import AnalysisResult, GeneratedCase, MissingFieldsResult, RunPaths, utc_now
 from .support.scoring import evaluate_fields, extract_rule_results
+
+NOT_SUBMITTED = "Not submitted: "
 
 CaseCompletedHandler = Callable[
     [AnalysisResult, MissingFieldsResult],
@@ -74,6 +76,7 @@ def run_missing_fields(
     field_results: list[MissingFieldsResult] = []
 
     stop_reason: str | None = None
+    guard = FailureGuard()
 
     for case in selected_cases:
         if stop_reason is None:
@@ -85,7 +88,7 @@ def run_missing_fields(
                 case_id=case.case_id,
                 document_type=case.document_type,
                 stage="not_submitted",
-                error=f"Not submitted: {stop_reason}",
+                error=f"{NOT_SUBMITTED}{stop_reason}",
                 started_at=now,
                 finished_at=now,
             )
@@ -95,8 +98,15 @@ def run_missing_fields(
         analyses.append(analysis)
         field_results.append(field_result)
 
-        if stop_reason is None and backend.must_stop(analysis):
-            stop_reason = analysis.error or "Backend failure requires stopping further submissions."
+        if stop_reason is None:
+            if backend.must_stop(analysis):
+                stop_reason = (
+                    analysis.error or "Backend failure requires stopping further submissions."
+                )
+            else:
+                stop_reason = guard.stop_reason(
+                    analysis_failed=analysis.analysis_failed, error=analysis.error
+                )
 
         if on_case_completed is not None:
             on_case_completed(analysis, field_result)

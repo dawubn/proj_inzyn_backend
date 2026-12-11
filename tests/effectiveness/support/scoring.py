@@ -17,6 +17,7 @@ from .models import (
     MissingFieldsResult,
     Outcome,
 )
+from .stats import clustered_interval
 
 
 def extract_rule_results(
@@ -188,16 +189,34 @@ def aggregate_missing_fields(
     return calculate_metrics(assessment for result in results for assessment in result.assessments)
 
 
-def metrics_by_document_type(
-    results: Iterable[MissingFieldsResult],
-) -> dict[str, MissingFieldsMetrics]:
-    grouped: dict[str, list[FieldAssessment]] = defaultdict(list)
+def missing_fields_summary(results: Iterable[MissingFieldsResult]) -> dict[str, Any]:
+    """Metrics with intervals that treat each document, not each field, as a sample."""
 
-    for result in results:
-        for assessment in result.assessments:
-            grouped[assessment.document_type].append(assessment)
+    selected = list(results)
+    metrics = aggregate_missing_fields(selected)
+    per_document = [result.metrics for result in selected]
 
     return {
-        document_type: calculate_metrics(assessments)
-        for document_type, assessments in sorted(grouped.items())
+        **metrics.to_dict(),
+        "documents": len(selected),
+        "recall_ci95": clustered_interval(
+            (item.tp, item.actual_missing_fields) for item in per_document
+        ),
+        "precision_ci95": clustered_interval(
+            (item.tp, item.reported_missing_fields) for item in per_document
+        ),
     }
+
+
+def summary_by_document_type(
+    results: Iterable[MissingFieldsResult],
+    document_types: Mapping[str, str],
+) -> dict[str, dict[str, Any]]:
+    """Per generated document type; documents without assessments still count in n."""
+
+    grouped: dict[str, list[MissingFieldsResult]] = defaultdict(list)
+
+    for result in results:
+        grouped[document_types.get(result.case_id, "unknown")].append(result)
+
+    return {name: missing_fields_summary(items) for name, items in sorted(grouped.items())}

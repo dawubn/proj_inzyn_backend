@@ -3,23 +3,48 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, Self
 
 import httpx
 
-from .models import (
-    AnalysisResult,
-    GeneratedCase,
-    JsonObject,
-    LogEvent,
-    RunConfig,
-    RunPaths,
-    utc_now,
-)
+from .models import AnalysisResult, GeneratedCase, JsonObject, LogEvent, RunPaths, utc_now
 
 EventHandler = Callable[[LogEvent], None]
+
+# Longest part of the backend's error message repeated in benchmark errors.
+ERROR_MESSAGE_LIMIT = 300
+
+# After this many analyses in a row that the backend itself reported as failed,
+# the cause is systematic (quota, configuration), so submissions stop.
+MAX_CONSECUTIVE_FAILURES = 3
+
+
+class ClientSettings(Protocol):
+    """Connection settings shared by every benchmark that drives the backend."""
+
+    @property
+    def backend_url(self) -> str: ...
+
+    @property
+    def timeout_seconds(self) -> float: ...
+
+    @property
+    def poll_interval_seconds(self) -> float: ...
+
+
+class UploadableCase(Protocol):
+    """A generated document that can be uploaded, whatever the benchmark."""
+
+    @property
+    def case_id(self) -> str: ...
+
+    @property
+    def filename(self) -> str: ...
+
+    @property
+    def document_type(self) -> str: ...
 
 
 class BackendError(RuntimeError):
@@ -30,15 +55,70 @@ class AnalysisTimeoutError(BackendError):
     """Analysis did not finish before the configured deadline."""
 
 
+class AnalysisFailedError(BackendError):
+    """The backend finished the analysis with a failure status; its slot is free again."""
+
+
+class OptionsIgnoredError(BackendError):
+    """The backend did not apply an analysis option the benchmark relies on."""
+
+
+class FailureGuard:
+    """Decide when failed analyses mean that further submissions are pointless.
+
+    A single analysis the backend finished as failed (e.g. a cloud OCR error) does
+    not stop a run: its processing slot is free and the next document may succeed.
+    MAX_CONSECUTIVE_FAILURES such failures in a row do.
+    """
+
+    def __init__(self, limit: int = MAX_CONSECUTIVE_FAILURES) -> None:
+        self.limit = limit
+        self.consecutive = 0
+
+    def stop_reason(self, *, analysis_failed: bool, error: str | None) -> str | None:
+        self.consecutive = self.consecutive + 1 if analysis_failed else 0
+
+        if self.consecutive >= self.limit:
+            return f"{self.consecutive} failed analyses in a row; last error: {error}"
+
+        return None
+
+
+def check_ai_analysis(payload: JsonObject, expected: bool) -> None:
+    """Prove that the AI analysis ran only if it was requested.
+
+    FastAPI ignores unknown query parameters, so a renamed parameter or an older
+    backend would silently run (or skip) the LLM. The backend echoes the option
+    and marks a skipped legal analysis; both must agree with the request.
+    """
+
+    options = payload.get("options")
+    legal = payload.get("legal_analysis_result")
+    applied = options.get("ai_analysis_enabled") if isinstance(options, dict) else None
+    skipped = legal.get("skipped") if isinstance(legal, dict) else None
+
+    if applied is None or skipped is None:
+        raise OptionsIgnoredError(
+            "Backend did not report whether the AI analysis ran; cannot verify ai_analysis."
+        )
+
+    if applied is not expected or skipped is expected:
+        raise OptionsIgnoredError(
+            f"Requested ai_analysis={expected}, backend applied {applied} (skipped={skipped})."
+        )
+
+
 class BackendClient:
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only connection options
         self,
-        config: RunConfig,
+        config: ClientSettings,
         *,
         access_token: str | None = None,
         email: str | None = None,
         password: str | None = None,
         on_event: EventHandler | None = None,
+        analysis_params: Mapping[str, Any] | None = None,
+        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.config = config
         self._access_token = access_token
@@ -46,15 +126,19 @@ class BackendClient:
         self._password = password
         self._on_event = on_event
         self._authenticated = False
+        # Query parameters sent with every analysis request, e.g. {"ai_analysis": False}.
+        self._analysis_params = dict(analysis_params or {})
 
         self._client = httpx.Client(
             base_url=config.backend_url.rstrip("/"),
             timeout=120.0,
             trust_env=False,
             follow_redirects=False,
+            # Tests plug in httpx.MockTransport to exercise the client offline.
+            transport=transport,
         )
 
-    def __enter__(self) -> BackendClient:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(
@@ -191,7 +275,7 @@ class BackendClient:
 
     def upload_document(
         self,
-        case: GeneratedCase,
+        case: UploadableCase,
         documents_directory: Path,
     ) -> str:
         path = documents_directory / case.filename
@@ -220,12 +304,18 @@ class BackendClient:
         document_id: str,
         *,
         case_id: str,
+        options: Mapping[str, Any] | None = None,
     ) -> str:
+        """Queue the full pipeline; `options` override the client-wide analysis parameters."""
         response = self._request(
             "POST",
             "/api/v1/redactions/legal-analysis",
             case_id=case_id,
-            params={"document_id": document_id},
+            params={
+                **self._analysis_params,
+                **(options or {}),
+                "document_id": document_id,
+            },
         )
 
         return self._required_id(
@@ -240,6 +330,24 @@ class BackendClient:
         if result.analysis_id is None:
             raise BackendError("Cannot poll without an analysis ID.")
 
+        def remember(payload: JsonObject) -> None:
+            result.analysis_payload = payload
+
+        return self.poll_analysis(result.analysis_id, case_id=result.case_id, on_payload=remember)
+
+    def poll_analysis(
+        self,
+        analysis_id: str,
+        *,
+        case_id: str,
+        on_payload: Callable[[JsonObject], None] | None = None,
+    ) -> JsonObject:
+        """Poll until the analysis finishes; returns the final payload.
+
+        `on_payload` receives every polled payload, so a caller keeps the last
+        one even when the analysis fails or times out.
+        """
+
         deadline = time.monotonic() + self.config.timeout_seconds
         previous_state: tuple[str, str, Any] | None = None
         last_event_at = 0.0
@@ -249,20 +357,22 @@ class BackendClient:
 
             if remaining <= 0:
                 raise AnalysisTimeoutError(
-                    f"Analysis {result.analysis_id} exceeded "
+                    f"Analysis {analysis_id} exceeded "
                     f"{self.config.timeout_seconds:g} seconds. "
                     "It may still be running on the backend."
                 )
 
             response = self._request(
                 "GET",
-                f"/api/v1/redactions/{result.analysis_id}",
-                case_id=result.case_id,
+                f"/api/v1/redactions/{analysis_id}",
+                case_id=case_id,
                 quiet=True,
                 timeout=min(120.0, remaining),
             )
             payload = self._json_object(response)
-            result.analysis_payload = payload
+
+            if on_payload is not None:
+                on_payload(payload)
 
             status = str(payload.get("status") or "unknown").lower()
             stage = str(payload.get("processing_stage") or "unknown")
@@ -275,7 +385,7 @@ class BackendClient:
                 self._emit(
                     "processing",
                     f"Analysis status: {status}; stage: {stage}.",
-                    case_id=result.case_id,
+                    case_id=case_id,
                     details={
                         "status": status,
                         "processing_stage": stage,
@@ -289,7 +399,12 @@ class BackendClient:
                 return payload
 
             if status in {"failed", "error", "ocr_failed", "cancelled"}:
-                raise BackendError(f"Analysis ended with status {status!r}.")
+                detail = str(payload.get("error_message") or "").strip()
+                if len(detail) > ERROR_MESSAGE_LIMIT:
+                    detail = detail[:ERROR_MESSAGE_LIMIT] + "..."
+                raise AnalysisFailedError(
+                    f"Analysis ended with status {status!r}" + (f": {detail}" if detail else ".")
+                )
 
             remaining = deadline - time.monotonic()
 
@@ -388,8 +503,12 @@ class BackendClient:
             )
 
             result.stage = "processing"
-            self.wait_for_analysis(result)
+            payload = self.wait_for_analysis(result)
             result.processed = True
+
+            if "ai_analysis" in self._analysis_params:
+                result.stage = "options"
+                check_ai_analysis(payload, bool(self._analysis_params["ai_analysis"]))
 
             result.stage = "report_json"
             result.report_payload = self.get_report(
@@ -422,6 +541,7 @@ class BackendClient:
 
         except Exception as exc:
             result.error = f"{result.stage}: {type(exc).__name__}: {exc}"
+            result.analysis_failed = isinstance(exc, AnalysisFailedError)
 
             self._emit(
                 result.stage,
@@ -445,11 +565,15 @@ class BackendClient:
 
     @staticmethod
     def must_stop(result: AnalysisResult) -> bool:
-        """Avoid further submissions after ambiguous processing failures."""
+        """Avoid further submissions after ambiguous processing failures.
 
-        if result.error is None:
+        An analysis the backend finished as failed is not ambiguous; repeated
+        ones are handled by FailureGuard.
+        """
+
+        if result.error is None or result.analysis_failed:
             return False
 
-        return result.stage in {"authentication", "trigger"} or (
+        return result.stage in {"authentication", "trigger", "options"} or (
             result.stage == "processing" and not result.processed
         )
