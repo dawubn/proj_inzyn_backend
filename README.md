@@ -584,7 +584,9 @@ Key variables:
 
 Generates 100 synthetic PDFs across 7 document types and runs the backend pipeline. Measures missing-field detection (TP, FN, FP, recall, precision), invalid-date outcomes, report consistency, and PDF export availability.
 
-Grammar defects, advisory fields, signatures, and visual elements are not scored. Classification accuracy is not tested.
+Grammar defects, advisory fields, signatures, and visual elements are not scored. Document type detection is reported for information (accuracy in the console, a confusion table in the JSON results) but does not decide the result.
+
+The LLM legal analysis is skipped by default (`ai_analysis=false`), because nothing in this benchmark scores it; classification, formal validation and the PDF report run before and independently of it. Every analysis is checked against the backend's `options.ai_analysis_enabled` and `legal_analysis_result.skipped`, so a parameter the backend ignored stops the run instead of passing silently. Pass `--ai-analysis` to run the full pipeline anyway.
 
 ### Running
 
@@ -612,4 +614,61 @@ Saved in `tests/effectiveness/result/test-YYYY-MM-DD/`:
 - `report_result.json` — detailed results.
 - `chart.png` — detection metrics and report consistency.
 
-Report consistency requires independent summaries via `--reference-summaries`. Without them, reports remain unchecked and execution returns a non-zero exit code. PDF checks verify availability and the header, not full content correctness.
+Report consistency is checked against formal results recomputed locally from the analysis' extracted fields and the recorded profile snapshot; `--reference-summaries` supplies independent summaries instead. PDF checks verify availability and the header, not full content correctness. The local recompute imports the backend's rule engine, so the machine that runs the benchmark needs the backend dependencies (`py -3.12 -m pip install -e ".[dev]"`) even when the backend itself runs in Docker; without them every report ends as NOT_CHECKED. Recall and precision come with 95% Wilson intervals with n = number of documents: fields of one document are correlated, so each document counts as one trial (a conservative bound). The console lists them per document type together with the number of documents, and explains why a run failed.
+
+The benchmark's own logic is covered by offline tests that run with the normal test suite:
+
+```powershell
+py -3.12 -m pytest tests/effectiveness/unit tests/anonymization/unit
+```
+
+## Anonymization Tests
+
+Generates synthetic PDFs with fictional personal data (names in several grammatical cases, addresses, PESEL, NIP, ID card numbers, bank accounts, phone numbers, e-mails) across 6 document types, runs them through `POST /api/v1/redactions/legal-analysis` and checks what still reaches the cloud:
+
+- **cloud OCR layer** — the text Azure read from the masked pages (`ocr_raw_result`),
+- **LLM prompt layer** — the text sent to the model, only with `--ai-analysis`.
+
+Every value is tracked where it is printed. Before a document is accepted, the generator proves that each value can be read in the document and cannot be read once its own occurrences are removed, so a leak can never be a coincidence. Matching tolerates OCR spacing, diacritics and single misread letters; the backend's `[UTAJNIONO: …]` labels are removed before searching.
+
+Measured, per kind of data, document type and variant:
+
+- **recall** — personal data fully hidden; partially readable values count as leaks and are reported separately,
+- **preservation** — text the analysis needs (titles, field captions, dates, amounts, clauses, court) that is still readable,
+- documents without any full leak, and with `--categories` other than `all`, whether data of unselected categories stays readable.
+
+Rates come with 95% Wilson intervals with n = number of documents, because values of one document share its layout, scan and OCR; the bound is conservative and an extra leak can never narrow it upwards. The backend masks no dates, even with the `date` category selected, so document dates are scored as required text and no kind of personal data uses that category. Numbers are matched exactly; only identifiers of 9 or more characters (phone, NIP, PESEL, ID card, account) still count as readable with one misread character.
+
+### Running
+
+From the backend directory:
+
+```powershell
+py -3.12 -m tests.anonymization.run
+```
+
+Useful options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--count` | `60` | documents with anonymization on |
+| `--variants` | `clean,scan` | `scan` rasterizes pages with skew, noise and JPEG compression |
+| `--categories` | `all` | `random` draws a subset per document; or a list such as `person,pesel` |
+| `--controls` | `2` | extra documents with anonymization off; they prove that leaks would be seen in the cloud OCR output |
+| `--ai-analysis` | off | also run the LLM and score its prompt (incurs model costs) |
+| `--no-images` | off | skip downloading redacted page previews |
+| `--max-full-leaks` / `--min-preservation` | `0` / `0.95` | pass criteria |
+| `--allow-partial-leaks` | off | partially readable values (e.g. six digits of a PESEL) fail the run unless this is set |
+| `--generate-only` | off | generate documents without contacting the backend |
+
+Credentials work as in the effectiveness tests. Real OCR calls may incur charges.
+
+### Results
+
+Saved in `tests/anonymization/result/test-YYYY-MM-DD/`:
+
+- `documents/` — generated PDFs.
+- `redacted/` — redacted page previews returned by the backend.
+- `log.json` — execution log.
+- `anonymization_result.json` — ground truth, backend texts and an assessment of every value.
+- `chart.png` — recall per kind of data and preservation of required text.
