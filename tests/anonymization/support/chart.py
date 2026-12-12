@@ -134,9 +134,17 @@ def _summary_lines(layer: dict[str, Any], result: RunResult) -> list[str]:
             "Control documents (anonymization off): personal data visible in "
             f"{_percentage(control['preservation'])} of values (n={control['to_keep']})"
         )
+    handwritten = layer["by_writing"].get("handwritten")
+    if result.config.handwriting and handwritten:
+        lines.append(
+            "Handwritten values: personal data hidden "
+            f"{_percentage(handwritten['recall'])}, required text readable "
+            f"{_percentage(handwritten['preservation'])}"
+        )
     lines.append(
         "Layer: text the cloud OCR read from the masked pages"
-        f"  |  status: {result.status.value}  |  seed: {result.config.seed}"
+        + ("  |  handwriting only" if result.config.handwriting else "")
+        + f"  |  status: {result.status.value}  |  seed: {result.config.seed}"
     )
     return lines
 
@@ -172,7 +180,7 @@ def save_chart(paths: RunPaths, result: RunResult) -> Path:
             reference=("threshold", result.config.min_preservation),
         )
         fig.suptitle(
-            "Anonymization results",
+            "Anonymization results" + (" — handwriting" if result.config.handwriting else ""),
             x=0.02,
             y=0.97,
             ha="left",
@@ -184,7 +192,7 @@ def save_chart(paths: RunPaths, result: RunResult) -> Path:
         for index, line in enumerate(_summary_lines(layer, result)):
             fig.text(
                 0.02,
-                0.18 - 0.045 * index,
+                0.19 - 0.04 * index,
                 line,
                 fontsize=10.5 if index < 2 else 9,
                 color=TEXT_PRIMARY if index < 2 else TEXT_SECONDARY,

@@ -66,6 +66,44 @@ def layer_texts(payload: Mapping[str, Any] | None) -> dict[str, str]:
     return texts
 
 
+def handwritten_spans(payload: Mapping[str, Any] | None) -> list[str] | None:
+    """Text the cloud OCR itself marked as handwriting (Azure styles[].isHandwritten).
+
+    None when the raw OCR result carries no styles at all, so "not reported"
+    is never mistaken for "no handwriting left".
+    """
+
+    if not isinstance(payload, Mapping):
+        return None
+
+    ocr = payload.get("ocr_raw_result")
+
+    if not isinstance(ocr, Mapping) or not isinstance(ocr.get("styles"), list):
+        return None
+
+    content = str(ocr.get("content") or "")
+    spans: list[str] = []
+
+    for style in ocr["styles"]:
+        if not isinstance(style, Mapping):
+            continue
+        if not style.get("isHandwritten", style.get("is_handwritten")):
+            continue
+        for span in style.get("spans") or []:
+            if not isinstance(span, Mapping):
+                continue
+            start = int(span.get("offset", 0))
+            text = content[start : start + int(span.get("length", 0))]
+            if text.strip():
+                spans.append(text)
+
+    return spans
+
+
+def is_mask_label(span: str) -> bool:
+    return "UTAJN" in span.upper()
+
+
 def scored_layers(case: GeneratedCase) -> tuple[Layer, ...]:
     if case.options.ai_analysis:
         return (Layer.CLOUD_OCR, Layer.LLM_PROMPT)
@@ -90,6 +128,7 @@ def evaluate_case(case: GeneratedCase, execution: CaseExecution) -> CaseResult:
 
     assessments: list[Assessment] = []
     labels: dict[str, dict[str, int]] = {}
+    hand = _writing_font(case)
 
     for layer in scored_layers(case):
         text = execution.layer_texts.get(layer) if execution.processed else None
@@ -119,10 +158,23 @@ def evaluate_case(case: GeneratedCase, execution: CaseExecution) -> CaseResult:
                     classification=classify(item, exposure),
                     readable_fragments=readable,
                     control=case.is_control,
+                    handwritten=item.handwritten,
+                    hand=hand if item.handwritten else None,
                 )
             )
 
     return CaseResult(case_id=case.case_id, assessments=tuple(assessments), labels_found=labels)
+
+
+def _writing_font(case: GeneratedCase) -> str | None:
+    handwriting = case.metadata.get("handwriting")
+
+    if not isinstance(handwriting, Mapping):
+        return None
+
+    writing = handwriting.get("writing")
+    font = writing.get("font") if isinstance(writing, Mapping) else None
+    return font if isinstance(font, str) else None
 
 
 def calculate_metrics(assessments: Iterable[Assessment]) -> MaskingMetrics:
@@ -242,6 +294,13 @@ def summarize_layer(assessments: Iterable[Assessment], layer: Layer) -> JsonObje
             lambda item: item.kind,
         ),
         "by_variant": _breakdown(scored, lambda item: item.variant),
+        "by_writing": _breakdown(
+            scored, lambda item: "handwritten" if item.handwritten else "printed"
+        ),
+        # Handwritten values per handwriting font: which hands the masking misses.
+        "by_hand": _breakdown(
+            (item for item in scored if item.hand is not None), lambda item: item.hand or ""
+        ),
         "by_document_type": _breakdown(scored, lambda item: item.document_type),
         # Anonymization off: every value should be readable. A low rate means the
         # output or the matcher cannot see data, and leak counts are not trustworthy.
@@ -251,3 +310,75 @@ def summarize_layer(assessments: Iterable[Assessment], layer: Layer) -> JsonObje
 
 def all_assessments(results: Iterable[CaseResult]) -> list[Assessment]:
     return [assessment for result in results for assessment in result.assessments]
+
+
+def handwriting_summary(
+    cases: Iterable[GeneratedCase], executions: Iterable[CaseExecution]
+) -> JsonObject:
+    """What the cloud OCR itself recognised as handwriting.
+
+    Independent of where the matcher finds a value: Azure flags the spans it read
+    as handwritten. On control documents this shows that the synthetic writing
+    is taken for real handwriting; on masked documents, which handwritten personal
+    data was still read as handwriting.
+    """
+
+    by_case = {execution.case_id: execution for execution in executions}
+    documents = 0
+    reported = 0
+    unlabeled = 0
+    with_spans = 0
+    personal = Counter[str]()
+    control = Counter[str]()
+
+    for case in cases:
+        execution = by_case.get(case.case_id)
+
+        if execution is None or not execution.processed:
+            continue
+
+        documents += 1
+        spans = execution.handwritten_spans
+
+        if spans is None:
+            continue
+
+        reported += 1
+        written = TextLayer("\n".join(spans))
+        handwritten_items = [item for item in case.items if item.handwritten]
+
+        if case.is_control:
+            for item in handwritten_items:
+                control["items"] += 1
+                exposure, _ = written.item_exposure(item)
+                control["seen"] += exposure == Exposure.VISIBLE
+            continue
+
+        left = [span for span in spans if not is_mask_label(span)]
+        unlabeled += len(left)
+        with_spans += bool(left)
+
+        for item in handwritten_items:
+            if item.group != ItemGroup.PERSONAL:
+                continue
+            personal["items"] += 1
+            exposure, _ = written.item_exposure(item)
+            personal["readable"] += exposure != Exposure.HIDDEN
+
+    return {
+        "documents_processed": documents,
+        "documents_with_styles": reported,
+        "masked_documents_with_handwriting_left": with_spans,
+        "handwritten_spans_left": unlabeled,
+        "personal_items": personal["items"],
+        "personal_read_as_handwriting": personal["readable"],
+        "control_items": control["items"],
+        "control_seen_as_handwriting": control["seen"],
+        "control_rate": control["seen"] / control["items"] if control["items"] else None,
+        "note": (
+            "From styles[].isHandwritten of the cloud OCR. Spans left after masking may "
+            "include handwritten dates, amounts and places, which must stay readable. A low "
+            "control rate means the cloud OCR does not take the synthetic writing for "
+            "handwriting."
+        ),
+    }

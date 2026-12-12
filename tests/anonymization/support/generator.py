@@ -1,7 +1,9 @@
 """Generate synthetic documents with personal data and item-level ground truth.
 
 Every value is inserted through a tracked segment, so the generator knows each
-place where it appears. Before a document is accepted, a self-check proves that
+place where it appears. In handwriting mode the personal data, dates, amounts
+and places are written by hand on the printed form, people sign it, and every
+page is turned into a picture. Before a document is accepted, a self-check proves that
 every value can be found in the document text and cannot be found once its own
 occurrences are removed; otherwise the scoring could not tell a leak from a
 coincidence, and the document is drawn again.
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import random
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -25,6 +28,7 @@ from .catalog import (
     CONTEXT_KINDS,
     EMAIL_DOMAINS,
     EMAIL_HANDLES,
+    HANDWRITTEN_CONTEXT,
     HOUSE_NUMBERS,
     MONTHS_GENITIVE,
     PEOPLE,
@@ -36,6 +40,7 @@ from .catalog import (
     resolve_categories,
     resolve_document_types,
 )
+from .handwriting import Hand, HandwritingRenderer, check_fonts, draw_hand
 from .matching import TextLayer, fold
 from .models import (
     CaseOptions,
@@ -48,15 +53,19 @@ from .models import (
     RunConfig,
     Variant,
 )
-from .scan import degrade_pdf
+from .scan import degrade_pdf, rasterize_pdf
 
-GENERATOR_VERSION = "1.0"
+GENERATOR_VERSION = "1.1"
 FONT_NAME = "AnonymizationDejaVu"
 BOLD_FONT_NAME = "AnonymizationDejaVuBold"
 MAX_ATTEMPTS = 25
 
 PRESENTATIONS = ("form", "prose")
 FORM_LAYOUTS = ("inline", "stacked", "table")
+
+# How a part is drawn in handwriting mode.
+WRITING = "writing"
+SIGNATURE = "signature"
 
 FIELD_CAPTIONS: Mapping[str, str] = {
     "pesel": "PESEL",
@@ -83,6 +92,8 @@ class _Part:
     # Fragment name -> text of this occurrence, e.g. {"surname": "Kowalskiego"}.
     pieces: Mapping[str, str] = field(default_factory=dict)
     bold: bool = False
+    # WRITING or SIGNATURE when drawn by hand; None when printed.
+    hand: str | None = None
 
 
 @dataclass(slots=True)
@@ -109,6 +120,7 @@ class _Draft:
     pieces: dict[str, list[str]] = field(default_factory=dict)
     occurrences: int = 0
     styles: list[str] = field(default_factory=list)
+    handwritten: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,9 +146,10 @@ class _Persona:
 
 
 class _Builder:
-    def __init__(self) -> None:
+    def __init__(self, *, handwriting: bool = False) -> None:
         self.blocks: list[_Block] = []
         self.drafts: dict[str, _Draft] = {}
+        self.handwriting = handwriting
 
     # -- items
 
@@ -147,7 +160,15 @@ class _Builder:
             self.drafts[key] = draft
         return draft
 
-    def _record(self, draft: _Draft, pieces: Mapping[str, str], style: str) -> None:
+    def _record(
+        self, draft: _Draft, pieces: Mapping[str, str], style: str, hand: str | None
+    ) -> None:
+        if draft.occurrences and draft.handwritten != (hand is not None):
+            # Scoring reports a value as handwritten or printed, so it must be one of them.
+            raise GenerationError(
+                f"{draft.key} is printed in one place and handwritten in another."
+            )
+        draft.handwritten = hand is not None
         draft.occurrences += 1
         if style not in draft.styles:
             draft.styles.append(style)
@@ -160,15 +181,18 @@ class _Builder:
         self, kind: str, value: str, printed: str, pieces: Mapping[str, str], style: str
     ) -> _Part:
         key = f"{kind}:{value}"
-        self._record(self._draft(key, kind, value, context=False), pieces, style)
-        return _Part(printed, key, pieces)
+        hand = SIGNATURE if style.startswith("signature") else WRITING
+        drawn = hand if self.handwriting else None
+        self._record(self._draft(key, kind, value, context=False), pieces, style, drawn)
+        return _Part(printed, key, pieces, hand=drawn)
 
     def context(self, kind: str, text: str, *, bold: bool = False) -> _Part:
         if kind not in CONTEXT_KINDS:
             raise ValueError(f"Unknown context kind: {kind!r}.")
         key = f"ctx:{kind}:{fold(text)}"
-        self._record(self._draft(key, kind, text, context=True), {"text": text}, kind)
-        return _Part(text, key, {"text": text}, bold=bold)
+        drawn = WRITING if self.handwriting and kind in HANDWRITTEN_CONTEXT else None
+        self._record(self._draft(key, kind, text, context=True), {"text": text}, kind, drawn)
+        return _Part(text, key, {"text": text}, bold=bold, hand=drawn)
 
     # -- personal data
 
@@ -274,6 +298,10 @@ class _Context:
     issued: date
     presentation: str
     form_layout: str
+
+    @property
+    def handwriting(self) -> bool:
+        return self.builder.handwriting
 
     def gendered(self, persona: _Persona, male: str, female: str) -> str:
         return persona.person.gendered(male, female)
@@ -393,6 +421,15 @@ def _clause(ctx: _Context, group: str) -> _Part:
     return ctx.builder.context("clause", ctx.rng.choice(CLAUSES[group]))
 
 
+def _signature(ctx: _Context, persona: _Persona, caption: str) -> None:
+    """A handwritten signature after its caption; only handwritten documents are signed."""
+
+    if ctx.handwriting:
+        ctx.builder.add(
+            _caption(ctx, caption), ": ", ctx.builder.person(persona, style="signature")
+        )
+
+
 # --------------------------------------------------------------------------- templates
 
 
@@ -418,7 +455,10 @@ def _power_of_attorney(ctx: _Context) -> None:
         b.person(attorney, "dat"),
         " na czas nieokreślony.",
     )
-    b.add(_caption(ctx, "Własnoręczny podpis"), ": ................................")
+    if ctx.handwriting:
+        _signature(ctx, principal, "Własnoręczny podpis")
+    else:
+        b.add(_caption(ctx, "Własnoręczny podpis"), ": ................................")
 
 
 def _contract(ctx: _Context) -> None:
@@ -442,6 +482,8 @@ def _contract(ctx: _Context) -> None:
         " brutto i zostanie zapłacone przelewem.",
     )
     b.add("§ 3. Za wykonanie umowy odpowiada ", b.person(contractor, "nom"), ".")
+    _signature(ctx, client, "Podpis Zamawiającego")
+    _signature(ctx, contractor, "Podpis Wykonawcy")
 
 
 def _lawsuit(ctx: _Context) -> None:
@@ -486,6 +528,7 @@ def _lawsuit(ctx: _Context) -> None:
         b.person(defendant, "dat"),
         ", lecz pozostało ono bez odpowiedzi.",
     )
+    _signature(ctx, plaintiff, ctx.gendered(plaintiff, "Podpis powoda", "Podpis powódki"))
 
 
 def _demand_letter(ctx: _Context) -> None:
@@ -518,6 +561,7 @@ def _demand_letter(ctx: _Context) -> None:
         b.identifier(creditor, "email", "prose"),
         ".",
     )
+    _signature(ctx, creditor, ctx.gendered(creditor, "Podpis wierzyciela", "Podpis wierzycielki"))
 
 
 def _invoice(ctx: _Context) -> None:
@@ -624,6 +668,7 @@ def _items(builder: _Builder, options: CaseOptions) -> KeyedItems:
                 occurrences=draft.occurrences,
                 styles=tuple(draft.styles),
                 reason="Needed by the analysis; must stay readable.",
+                handwritten=draft.handwritten,
             )
             items.append((draft.key, item))
             continue
@@ -652,6 +697,7 @@ def _items(builder: _Builder, options: CaseOptions) -> KeyedItems:
             occurrences=draft.occurrences,
             styles=tuple(draft.styles),
             reason=reason,
+            handwritten=draft.handwritten,
         )
         items.append((draft.key, item))
 
@@ -720,15 +766,84 @@ def _register_fonts() -> None:
             pdfmetrics.registerFont(TTFont(name, str(path)))
 
 
-def _markup(parts: Sequence[_Part]) -> str:
+@dataclass(frozen=True, slots=True)
+class Handwriting:
+    """Who writes what: one hand fills the form in, every person signs in their own."""
+
+    writing: Hand
+    # Builder key of a person, e.g. "person:Jan Kowalski" -> that person's signature.
+    signatures: Mapping[str, Hand]
+    seed: int
+
+    def hand(self, part: _Part) -> Hand:
+        signature = self.signatures.get(part.key or "")
+        return signature if part.hand == SIGNATURE and signature is not None else self.writing
+
+    def to_dict(self) -> JsonObject:
+        return {
+            "writing": self.writing.to_dict(),
+            "signatures": {
+                key.removeprefix("person:"): hand.to_dict() for key, hand in self.signatures.items()
+            },
+            "seed": self.seed,
+        }
+
+
+def _draw_handwriting(rng: random.Random, personas: Sequence[_Persona]) -> Handwriting:
+    return Handwriting(
+        writing=draw_hand(rng),
+        signatures={
+            f"person:{persona.person.full_name}": draw_hand(rng, signature=True)
+            for persona in personas
+        },
+        seed=rng.randrange(2**32),
+    )
+
+
+def _markup(
+    parts: Sequence[_Part],
+    draw: Callable[[_Part], str] | None = None,
+) -> str:
     chunks: list[str] = []
     for part in parts:
+        if part.hand is not None:
+            if draw is None:
+                raise GenerationError("A handwritten part needs a handwriting renderer.")
+            chunks.append(draw(part))
+            continue
         text = "<br/>".join(escape(line) for line in part.text.split("\n"))
         chunks.append(f"<b>{text}</b>" if part.bold else text)
     return "".join(chunks)
 
 
-def render_pdf(path: Path, blocks: Sequence[_Block], title: str) -> None:
+def render_pdf(
+    path: Path,
+    blocks: Sequence[_Block],
+    title: str,
+    handwriting: Handwriting | None = None,
+) -> None:
+    """Render the blocks; handwritten parts become pictures of ink, never PDF text."""
+
+    if handwriting is None:
+        _render_pdf(path, blocks, title, None)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="handwriting_") as directory:
+        renderer = HandwritingRenderer(Path(directory), handwriting.seed)
+        _render_pdf(
+            path,
+            blocks,
+            title,
+            lambda part: renderer.markup(part.text, handwriting.hand(part)),
+        )
+
+
+def _render_pdf(
+    path: Path,
+    blocks: Sequence[_Block],
+    title: str,
+    draw: Callable[[_Part], str] | None,
+) -> None:
     from reportlab.lib import colors
     from reportlab.lib.enums import TA_CENTER
     from reportlab.lib.pagesizes import A4
@@ -785,10 +900,10 @@ def render_pdf(path: Path, blocks: Sequence[_Block], title: str) -> None:
 
     for block in blocks:
         if block.style == "row":
-            rows.append([Paragraph(_markup(cell), body) for cell in block.cells])
+            rows.append([Paragraph(_markup(cell, draw), body) for cell in block.cells])
             continue
         flush_rows()
-        story.append(Paragraph(_markup(block.cells[0]), styles[block.style]))
+        story.append(Paragraph(_markup(block.cells[0], draw), styles[block.style]))
 
     flush_rows()
 
@@ -823,8 +938,8 @@ def _draw_options(rng: random.Random, config: RunConfig, *, control: bool) -> Ca
 
 
 def _build(
-    rng: random.Random, document_type: str, options: CaseOptions
-) -> tuple[_Builder, KeyedItems, JsonObject]:
+    rng: random.Random, document_type: str, options: CaseOptions, *, handwriting: bool = False
+) -> tuple[_Builder, KeyedItems, JsonObject, Handwriting | None]:
     problems: list[Problem] = []
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -838,7 +953,7 @@ def _build(
         ]
         ctx = _Context(
             rng=rng,
-            builder=_Builder(),
+            builder=_Builder(handwriting=handwriting),
             personas=personas,
             place=cities[2],
             court=cities[3],
@@ -864,7 +979,10 @@ def _build(
                 {problem.item_id: problem.message for problem in problems}.items()
             ),
         }
-        return ctx.builder, tuple(pair for pair in items if pair[0] not in dropped), metadata
+        # Hands are drawn only for handwritten documents, so printed runs keep their seeds.
+        hands = _draw_handwriting(rng, ctx.personas[:2]) if handwriting else None
+        kept = tuple(pair for pair in items if pair[0] not in dropped)
+        return ctx.builder, kept, metadata, hands
 
     raise GenerationError(
         f"{document_type}: no checkable document after {MAX_ATTEMPTS} attempts: "
@@ -893,6 +1011,10 @@ def generate_documents(output_directory: Path, config: RunConfig) -> list[Genera
     # Reproducible synthetic test data, not security-sensitive randomness.
     rng = random.Random(config.seed)  # noqa: S311
     output_directory = Path(output_directory)
+
+    if config.handwriting:
+        check_fonts()
+
     output_directory.mkdir(parents=True, exist_ok=True)
 
     plan = _plan(rng, config)
@@ -906,7 +1028,9 @@ def generate_documents(output_directory: Path, config: RunConfig) -> list[Genera
 
     for case_id, document_type, variant, control in plan:
         options = _draw_options(rng, config, control=control)
-        builder, items, metadata = _build(rng, document_type, options)
+        builder, items, metadata, hands = _build(
+            rng, document_type, options, handwriting=config.handwriting
+        )
         path = output_directory / f"{case_id}.pdf"
         temporary = path.with_suffix(".pdf.tmp")
 
@@ -918,11 +1042,16 @@ def generate_documents(output_directory: Path, config: RunConfig) -> list[Genera
                 "synthetic_identifiers": True,
             }
         )
+        if hands is not None:
+            metadata["handwriting"] = hands.to_dict()
 
         try:
-            render_pdf(temporary, builder.blocks, TITLES[document_type])
+            render_pdf(temporary, builder.blocks, TITLES[document_type], hands)
             if variant == Variant.SCAN:
                 metadata["scan"] = degrade_pdf(temporary, rng)
+            elif hands is not None:
+                # A handwritten form exists on paper: even the clean variant is a picture.
+                metadata["raster"] = rasterize_pdf(temporary)
             metadata["sha256"] = hashlib.sha256(temporary.read_bytes()).hexdigest()
             temporary.replace(path)
         finally:

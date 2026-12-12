@@ -58,6 +58,24 @@ def mask_text(case: GeneratedCase, plan: Plan) -> str:
     return text
 
 
+def handwriting_styles(case: GeneratedCase, text: str) -> list[dict[str, Any]]:
+    """Azure-like styles: every handwritten value still printed in `text` is a span."""
+
+    spans = []
+
+    for item in case.items:
+        if not item.handwritten:
+            continue
+        for form in item.surface_forms:
+            for match in re.finditer(rf"(?<!\w){re.escape(form)}(?!\w)", text):
+                spans.append({"offset": match.start(), "length": len(form)})
+
+    if not spans:
+        return []
+
+    return [{"isHandwritten": True, "confidence": 0.9, "spans": spans}]
+
+
 @dataclass
 class FakeBackend:
     cases: dict[str, GeneratedCase]
@@ -69,6 +87,8 @@ class FakeBackend:
     # Behaves like a backend that does not know the ai_analysis parameter.
     ai_always_runs: bool = False
     polls_before_done: int = 1
+    # Behaves like an OCR result without styles (e.g. a local engine).
+    report_styles: bool = True
     requests: list[httpx.Request] = field(default_factory=list)
     _documents: dict[str, str] = field(default_factory=dict)
     _analyses: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -140,6 +160,10 @@ class FakeBackend:
         analysis_id = str(uuid.UUID(int=next(self._ids) + 1))
         text = mask_text(case, self.plan) if anonymize else case.text
         ai = params.get("ai_analysis", "true") == "true" or self.ai_always_runs
+        ocr: dict[str, Any] = {"content": text, "pages": []}
+
+        if self.report_styles:
+            ocr["styles"] = handwriting_styles(case, text)
 
         self._analyses[analysis_id] = {
             "id": analysis_id,
@@ -154,7 +178,7 @@ class FakeBackend:
                 "ai_model": "gpt-test" if ai else None,
             },
             "detected_document_type": case.document_type,
-            "ocr_raw_result": {"content": text, "pages": []},
+            "ocr_raw_result": ocr,
             "legal_analysis_result": {
                 "prompt": f"Dokument:\n---\n{text}\n---" if ai else "",
                 "skipped": not ai,

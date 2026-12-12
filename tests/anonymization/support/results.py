@@ -11,7 +11,7 @@ from tests.effectiveness.support import results as shared
 from tests.effectiveness.support.stats import wilson_interval
 
 from .models import CaseResult, Layer, LogEvent, RunPaths, RunResult
-from .scoring import all_assessments, scored_layers, summarize_layer
+from .scoring import all_assessments, handwriting_summary, scored_layers, summarize_layer
 
 DEFAULT_RESULT_DIRECTORY = Path(__file__).resolve().parents[1] / "result"
 SCHEMA_VERSION = "1.0"
@@ -35,6 +35,14 @@ METRICS_SCOPE = {
         "unselected": "personal data of categories turned off: must stay readable",
         "context": "titles, captions, dates, amounts and clauses: must stay readable",
         "control": "documents sent with anonymization off: shows that leaks would be seen",
+    },
+    "writing": {
+        "by_writing": "values written by hand (pictures of ink) versus printed",
+        "by_hand": "handwritten values per handwriting font of the document",
+        "handwriting": (
+            "only with --handwriting: what the cloud OCR itself flagged as handwritten "
+            "(styles[].isHandwritten), on masked and on control documents"
+        ),
     },
     "note": (
         "A value is readable when its words or digits can be found in the output text. "
@@ -160,6 +168,11 @@ def build_result_payload(result: RunResult) -> dict[str, Any]:
             ],
         },
         "summary": summarize(result),
+        "handwriting": (
+            handwriting_summary(result.cases, result.executions)
+            if result.config.handwriting
+            else None
+        ),
         "classification": _classification_summary(result),
         "metrics_scope": METRICS_SCOPE,
         "documents": documents,

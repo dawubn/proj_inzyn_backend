@@ -36,6 +36,7 @@ from .support.models import (
     utc_now,
 )
 from .support.results import RunLogger, create_run_directory, save_results, summarize
+from .support.scoring import handwriting_summary
 from .test_anonymization import NOT_SUBMITTED, run_anonymization
 
 # Errors listed in the console summary; all of them are in the JSON results.
@@ -58,6 +59,15 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="'all' (backend default), 'random' (a subset per document) or e.g. person,pesel.",
     )
     parser.add_argument("--variants", default="clean,scan", help="clean, scan or both.")
+    parser.add_argument(
+        "--handwriting",
+        action="store_true",
+        help=(
+            "Test handwriting alone: personal data, dates, amounts and places are filled in "
+            "by hand and the documents are signed; every page is a picture (clean = sharp "
+            "colour scan, scan = degraded grey scan)."
+        ),
+    )
     parser.add_argument(
         "--controls",
         type=int,
@@ -113,6 +123,7 @@ def build_config(args: argparse.Namespace) -> RunConfig:
         control_count=args.controls,
         ai_analysis=args.ai_analysis,
         download_images=not args.no_images,
+        handwriting=args.handwriting,
         timeout_seconds=args.timeout,
         poll_interval_seconds=args.poll,
         generate_only=args.generate_only,
@@ -244,10 +255,12 @@ class AnonymizationRunner:
     def execute(self) -> None:
         self.logger.log(
             "run",
-            "Anonymization benchmark started.",
+            "Anonymization benchmark started"
+            + (" (handwriting only)." if self.config.handwriting else "."),
             details={
                 "output_directory": str(self.paths.root),
                 "seed": self.config.seed,
+                "handwriting": self.config.handwriting,
                 "document_count": self.config.document_count,
                 "control_count": self.config.control_count,
             },
@@ -344,6 +357,66 @@ class AnonymizationRunner:
         return failures
 
 
+def _metric_line(label: str, metrics: dict[str, Any], *, hide: bool) -> str:
+    if hide:
+        return (
+            f"    {label:<21} hidden {metrics['tp']:>4} / {metrics['to_hide']:<4}"
+            f" {format_percentage(metrics['recall']):>8}"
+            f"   full {metrics['fn_full']:>3}   partial {metrics['fn_partial']:>3}"
+        )
+    return (
+        f"    {label:<21} readable {metrics['tn']:>4} / {metrics['to_keep']:<4}"
+        f" {format_percentage(metrics['preservation']):>8}   over-masked {metrics['fp']:>3}"
+    )
+
+
+def _writing_lines(name: str, layer: dict[str, Any]) -> list[str]:
+    """Handwritten versus printed values, and the handwritten ones per font."""
+
+    lines = [f"[{name}] handwritten vs printed (personal data hidden / required text kept):"]
+
+    for writing in ("handwritten", "printed"):
+        metrics = layer["by_writing"].get(writing)
+        if metrics is None:
+            continue
+        if metrics["to_hide"]:
+            lines.append(_metric_line(f"{writing} personal", metrics, hide=True))
+        if metrics["to_keep"]:
+            lines.append(_metric_line(f"{writing} required", metrics, hide=False))
+
+    if layer["by_hand"]:
+        lines.append(f"[{name}] handwritten values per handwriting font:")
+        for hand, metrics in layer["by_hand"].items():
+            if metrics["to_hide"]:
+                lines.append(_metric_line(hand, metrics, hide=True))
+
+    return lines
+
+
+def _handwriting_lines(result: RunResult) -> list[str]:
+    summary = handwriting_summary(result.cases, result.executions)
+
+    if not summary["documents_with_styles"]:
+        return ["[handwriting] the cloud OCR reported no handwriting styles."]
+
+    lines = [
+        (
+            f"[handwriting] cloud OCR flagged {summary['handwritten_spans_left']} handwritten "
+            f"spans left after masking in {summary['masked_documents_with_handwriting_left']} "
+            f"documents; personal values among them: {summary['personal_read_as_handwriting']}"
+            f" / {summary['personal_items']}"
+        ),
+    ]
+
+    if summary["control_items"]:
+        lines.append(
+            "[handwriting] control documents: synthetic writing taken for handwriting in "
+            f"{format_percentage(summary['control_rate'])} of {summary['control_items']} values"
+        )
+
+    return lines
+
+
 def _layer_lines(name: str, layer: dict[str, Any]) -> list[str]:
     overall = layer["overall"]
     documents = layer["documents"]
@@ -414,6 +487,11 @@ def write_summary(paths: RunPaths, result: RunResult, failures: list[str]) -> No
     else:
         for name, layer in summarize(result).items():
             lines.extend(_layer_lines(name, layer))
+            if result.config.handwriting:
+                lines.extend(_writing_lines(name, layer))
+
+        if result.config.handwriting:
+            lines.extend(_handwriting_lines(result))
 
         lines.append("Benchmark: " + ("FAILED" if failures else "PASSED"))
         lines.extend(f"  - {reason}" for reason in failures)

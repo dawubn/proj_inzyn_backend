@@ -3,6 +3,9 @@
 Like an office scanner, the paper is cleaned to white. Noise over the whole page
 would be unrealistic and makes the backend's masked TIFF too large for Azure's
 free tier (4 MB per file).
+
+Handwritten documents are always image-only; their "clean" variant is a sharp
+colour scan without any degradation, so the ink keeps its colour.
 """
 
 from __future__ import annotations
@@ -10,6 +13,7 @@ from __future__ import annotations
 import io
 import random
 from pathlib import Path
+from typing import Any
 
 from .models import JsonObject
 
@@ -57,6 +61,43 @@ def degrade_pdf(path: Path, rng: random.Random) -> JsonObject:
             target = output.new_page(width=page.rect.width, height=page.rect.height)
             target.insert_image(target.rect, stream=buffer.getvalue())
 
+    _replace(path, output)
+
+    return {
+        "dpi": SCAN_DPI,
+        "skew_degrees": skew,
+        "blur_radius": blur,
+        "noise_sigma": NOISE_SIGMA,
+        "paper_white": PAPER_WHITE,
+        "jpeg_quality": JPEG_QUALITY,
+    }
+
+
+def rasterize_pdf(path: Path) -> JsonObject:
+    """Replace the PDF at `path` with sharp colour pictures of its pages: a clean scan.
+
+    Nothing is degraded and the pictures are lossless, so only the missing text
+    layer separates it from the original. Returns the parameters used.
+    """
+
+    import pymupdf
+
+    output = pymupdf.open()
+
+    with pymupdf.open(str(path)) as source:
+        for page in source:
+            pixmap = page.get_pixmap(dpi=SCAN_DPI, colorspace=pymupdf.csRGB, alpha=False)
+            target = output.new_page(width=page.rect.width, height=page.rect.height)
+            target.insert_image(target.rect, stream=pixmap.tobytes("png"))
+
+    _replace(path, output)
+
+    return {"dpi": SCAN_DPI, "color": True, "lossless": True}
+
+
+def _replace(path: Path, output: Any) -> None:
+    """Save `output` over the PDF at `path` without leaving a half-written file."""
+
     temporary = path.with_suffix(".scan.tmp")
 
     try:
@@ -67,12 +108,3 @@ def degrade_pdf(path: Path, rng: random.Random) -> JsonObject:
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-
-    return {
-        "dpi": SCAN_DPI,
-        "skew_degrees": skew,
-        "blur_radius": blur,
-        "noise_sigma": NOISE_SIGMA,
-        "paper_white": PAPER_WHITE,
-        "jpeg_quality": JPEG_QUALITY,
-    }

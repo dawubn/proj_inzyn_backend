@@ -116,6 +116,10 @@ CONTEXT_KINDS: Mapping[str, MatchMode] = MappingProxyType(
     }
 )
 
+# Required text that is written by hand in handwriting mode, as on a filled-in form;
+# titles, captions and clauses stay printed.
+HANDWRITTEN_CONTEXT: tuple[str, ...] = ("date", "date_words", "amount", "place")
+
 # Mirrors app.enums.analysis.RedactionCategory; a unit test guards against drift.
 # No kind of data uses "date": the backend drops every date before masking
 # (redaction_rules.find_pattern_spans), so dates are scored as required text.

@@ -20,7 +20,7 @@ from tests.effectiveness.support.backend import (
 
 from .catalog import CATEGORIES
 from .models import CaseExecution, GeneratedCase, JsonObject, RunPaths, utc_now
-from .scoring import layer_texts
+from .scoring import handwritten_spans, layer_texts
 
 PREVIEW_SIZE = "lg"
 
@@ -177,6 +177,7 @@ class AnonymizationClient(BackendClient):
             execution.layer_texts = {
                 str(layer): text for layer, text in layer_texts(payload).items()
             }
+            execution.handwritten_spans = handwritten_spans(payload)
 
             if download_images:
                 execution.stage = "images"

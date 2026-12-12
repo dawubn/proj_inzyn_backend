@@ -97,6 +97,8 @@ class RunConfig:
     control_count: int = 2
     ai_analysis: bool = False
     download_images: bool = True
+    # Personal data filled in by hand on image-only pages, scored on its own.
+    handwriting: bool = False
 
     timeout_seconds: float = 900.0
     poll_interval_seconds: float = 3.0
@@ -176,6 +178,8 @@ class GroundTruthItem:
     occurrences: int = 0
     styles: tuple[str, ...] = ()
     reason: str | None = None
+    # Written by hand (picture only) rather than printed.
+    handwritten: bool = False
 
     @property
     def must_hide(self) -> bool:
@@ -232,6 +236,8 @@ class CaseExecution:
     options_applied: JsonObject | None = None
     detected_document_type: str | None = None
     layer_texts: dict[str, str] = field(default_factory=dict)
+    # Spans the cloud OCR marked as handwritten; None when it reported no styles.
+    handwritten_spans: list[str] | None = None
     page_images: list[Path] = field(default_factory=list)
 
     started_at: str = field(default_factory=utc_now)
@@ -253,6 +259,9 @@ class Assessment:
     readable_fragments: tuple[str, ...] = ()
     # The document was sent with anonymization off (negative control).
     control: bool = False
+    handwritten: bool = False
+    # Handwriting font of the document, e.g. "caveat"; None for printed values.
+    hand: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
