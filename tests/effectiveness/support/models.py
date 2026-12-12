@@ -65,6 +65,8 @@ class RunConfig:
     poll_interval_seconds: float = 3.0
     generate_only: bool = False
     preview_chart: bool = True
+    # Nothing in this benchmark scores the LLM legal analysis; running it only adds cost.
+    ai_analysis: bool = False
 
     def __post_init__(self) -> None:
         if not self.backend_url.strip():
@@ -168,6 +170,8 @@ class AnalysisResult:
     stage: str = "not_submitted"
     error: str | None = None
     export_error: str | None = None
+    # The backend itself reported the analysis as failed (e.g. a cloud OCR error).
+    analysis_failed: bool = False
 
     started_at: str = field(default_factory=utc_now)
     finished_at: str | None = None
@@ -283,11 +287,14 @@ class ReportMetrics:
 
     @property
     def success_rate(self) -> float | None:
-        return self.passed / self.expected if self.expected else None
+        """Passed / processed, the definition used by the JSON results and the chart."""
+
+        return self.passed / self.processed if self.processed else None
 
     def to_dict(self) -> JsonObject:
         return {
             "expected": self.expected,
+            "processed": self.processed,
             "checked": self.checked,
             "passed": self.passed,
             "failed": self.failed,

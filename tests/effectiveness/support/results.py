@@ -17,7 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from .models import BenchmarkResult, LogEvent, ReportMetrics, RunPaths
-from .scoring import aggregate_missing_fields, metrics_by_document_type
+from .scoring import aggregate_missing_fields, missing_fields_summary, summary_by_document_type
+from .stats import wilson_interval
 
 DEFAULT_RESULT_DIRECTORY = Path(__file__).resolve().parents[1] / "result"
 REPLACE_ATTEMPTS = 8
@@ -233,6 +234,58 @@ def refresh_metrics(result: BenchmarkResult) -> None:
     )
 
 
+# Shown in the confusion table when the backend reported no document type at all.
+NOT_REPORTED = "(not reported)"
+
+
+def normalize_document_type(value: Any) -> str | None:
+    """ "Power of attorney", "POWER_OF_ATTORNEY" and "power-of-attorney" compare equal."""
+
+    if value is None:
+        return None
+
+    text = "_".join(str(value).strip().casefold().replace("-", " ").split())
+    return text or None
+
+
+def classification_summary(result: BenchmarkResult) -> dict[str, Any]:
+    """Document type the backend detected compared with the generated type.
+
+    A missing type is counted apart from a wrong one, so a renamed response
+    field cannot pass for a classifier that is always wrong.
+    """
+
+    cases = _index_by_case(result.cases, "cases")
+    confusion: dict[str, dict[str, int]] = {}
+    processed = 0
+    correct = 0
+    not_reported = 0
+
+    for analysis in result.analyses:
+        if not analysis.processed or analysis.case_id not in cases:
+            continue
+
+        payload = analysis.analysis_payload or {}
+        expected = normalize_document_type(cases[analysis.case_id].document_type) or ""
+        detected = normalize_document_type(payload.get("detected_document_type"))
+        processed += 1
+        not_reported += int(detected is None)
+        correct += int(detected == expected)
+        row = confusion.setdefault(expected, {})
+        label = detected or NOT_REPORTED
+        row[label] = row.get(label, 0) + 1
+
+    return {
+        "processed": processed,
+        "correct": correct,
+        "not_reported": not_reported,
+        "accuracy": correct / processed if processed else None,
+        # One classification per document: the trials are independent.
+        "accuracy_ci95": wilson_interval(correct, processed),
+        "confusion": dict(sorted(confusion.items())),
+    }
+
+
 def build_result_payload(result: BenchmarkResult) -> dict[str, Any]:
     refresh_metrics(result)
 
@@ -299,7 +352,7 @@ def build_result_payload(result: BenchmarkResult) -> dict[str, Any]:
         )
 
     return {
-        "schema_version": "1.2",
+        "schema_version": "1.3",
         "configuration": result.config,
         "execution": {
             "status": result.status,
@@ -326,20 +379,31 @@ def build_result_payload(result: BenchmarkResult) -> dict[str, Any]:
             ],
         },
         "summary": {
-            "missing_fields": result.missing_fields_metrics.to_dict(),
+            "missing_fields": missing_fields_summary(result.missing_fields_results),
             "reports": report_summary,
+            "classification": classification_summary(result),
         },
         "metrics_scope": {
             "missing_fields": {
                 "recall": "tp / (tp + fn)",
                 "precision": "tp / (tp + fp)",
                 "unit": "field",
+                "ci95": (
+                    "Wilson interval with n = number of documents: fields of one document "
+                    "are correlated, so each document counts as one trial (conservative)."
+                ),
                 "note": (
                     "Metrics cover recorded assessments only. "
                     "Unknown outcomes are not successful detections. "
                     "Invalid dates, advisory and visual fields, and "
                     "signatures are excluded from absence metrics."
                 ),
+            },
+            "classification": {
+                "accuracy": "detected_document_type == generated type / processed",
+                "normalization": "case, spaces and hyphens are ignored",
+                "not_reported": "processed documents without detected_document_type",
+                "note": "Reported for information; it does not decide the exit code.",
             },
             "reports": {
                 "success_rate": "passed / processed",
@@ -362,10 +426,10 @@ def build_result_payload(result: BenchmarkResult) -> dict[str, Any]:
                 ),
             },
         },
-        "by_document_type": {
-            name: metrics.to_dict()
-            for name, metrics in metrics_by_document_type(result.missing_fields_results).items()
-        },
+        "by_document_type": summary_by_document_type(
+            result.missing_fields_results,
+            {case.case_id: case.document_type for case in result.cases},
+        ),
         "documents": documents,
     }
 
