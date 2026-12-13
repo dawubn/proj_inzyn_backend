@@ -235,6 +235,9 @@ class CaseExecution:
 
     options_applied: JsonObject | None = None
     detected_document_type: str | None = None
+    # Confidence of the backend's classifier; 0.0 means it fell back to the type sent on
+    # upload, None means the backend did not report it.
+    classification_confidence: float | None = None
     layer_texts: dict[str, str] = field(default_factory=dict)
     # Spans the cloud OCR marked as handwritten; None when it reported no styles.
     handwritten_spans: list[str] | None = None

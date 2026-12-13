@@ -81,10 +81,28 @@ def summarize(result: RunResult) -> dict[str, Any]:
     return {layer.value: summarize_layer(assessments, layer) for layer in layers}
 
 
+# Confusion table labels for answers that are not the classifier's own detection.
+FALLBACK = "(fallback)"
+UNVERIFIED = "(confidence not reported)"
+
+
 def _classification_summary(result: RunResult) -> dict[str, Any]:
+    """Document type the backend detected compared with the generated type.
+
+    The benchmark sends the true type on upload, and the backend returns it with
+    confidence 0.0 when it cannot classify the document itself (no OCR text, a
+    classifier error, too few keyword cues). Such an echo is not a detection: it is
+    counted as a fallback, never as correct. Without a reported confidence an echo
+    cannot be told from a detection, so those documents are not counted as correct
+    either.
+    """
+
     cases = _index(result.cases, "cases")
     processed = 0
+    classified = 0
     correct = 0
+    fallback = 0
+    unverified = 0
     not_reported = 0
     confusion: dict[str, dict[str, int]] = {}
 
@@ -94,21 +112,45 @@ def _classification_summary(result: RunResult) -> dict[str, Any]:
 
         expected = shared.normalize_document_type(cases[item.case_id].document_type) or ""
         detected = shared.normalize_document_type(item.detected_document_type)
+        confidence = item.classification_confidence
         processed += 1
-        correct += int(detected == expected)
-        not_reported += int(detected is None)
+
+        if detected is None:
+            not_reported += 1
+            label = shared.NOT_REPORTED
+        elif confidence is None:
+            unverified += 1
+            label = UNVERIFIED
+        elif confidence <= 0:
+            fallback += 1
+            label = FALLBACK
+        else:
+            classified += 1
+            correct += int(detected == expected)
+            label = detected
+
         row = confusion.setdefault(expected, {})
-        label = detected or shared.NOT_REPORTED
         row[label] = row.get(label, 0) + 1
 
     return {
         "processed": processed,
+        "classified": classified,
         "correct": correct,
+        "fallback": fallback,
+        "unverified": unverified,
         "not_reported": not_reported,
+        # Fallbacks and unverified answers count as not detected.
         "accuracy": correct / processed if processed else None,
         "accuracy_ci95": wilson_interval(correct, processed),
+        # Accuracy of the documents the classifier really decided.
+        "accuracy_when_classified": correct / classified if classified else None,
+        "accuracy_when_classified_ci95": wilson_interval(correct, classified),
         "confusion": dict(sorted(confusion.items())),
-        "note": "Document type detected from masked pages; masking may hide the cues.",
+        "note": (
+            "Document type detected from masked pages; masking may hide the cues. "
+            "The true type is sent on upload and echoed with confidence 0.0 when the "
+            "backend cannot classify: such answers are counted as fallback, not correct."
+        ),
     }
 
 

@@ -65,6 +65,21 @@ def check_options(case: GeneratedCase, applied: Any) -> JsonObject:
     return dict(applied)
 
 
+def classification_confidence(payload: JsonObject) -> float | None:
+    """Classifier confidence from the analysis payload; None when it is not reported.
+
+    The backend returns the document type sent on upload, with confidence 0.0, when it
+    cannot classify the document itself, so that type must not count as a detection.
+    """
+
+    value = payload.get("classification_confidence")
+
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+
+    return float(value)
+
+
 def image_extension(media_type: str) -> str:
     """File extension for a preview's content type, e.g. image/webp -> .webp."""
 
@@ -174,6 +189,7 @@ class AnonymizationClient(BackendClient):
             check_ai_analysis(payload, case.options.ai_analysis)
             detected = payload.get("detected_document_type")
             execution.detected_document_type = detected if isinstance(detected, str) else None
+            execution.classification_confidence = classification_confidence(payload)
             execution.layer_texts = {
                 str(layer): text for layer, text in layer_texts(payload).items()
             }

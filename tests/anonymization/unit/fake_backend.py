@@ -89,6 +89,9 @@ class FakeBackend:
     polls_before_done: int = 1
     # Behaves like an OCR result without styles (e.g. a local engine).
     report_styles: bool = True
+    # Classifier confidence reported with the document type; 0.0 imitates the backend's
+    # fallback to the type sent on upload, None a backend that does not report it.
+    classification_confidence: float | None = 0.9
     requests: list[httpx.Request] = field(default_factory=list)
     _documents: dict[str, str] = field(default_factory=dict)
     _analyses: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -178,6 +181,7 @@ class FakeBackend:
                 "ai_model": "gpt-test" if ai else None,
             },
             "detected_document_type": case.document_type,
+            "classification_confidence": self.classification_confidence,
             "ocr_raw_result": ocr,
             "legal_analysis_result": {
                 "prompt": f"Dokument:\n---\n{text}\n---" if ai else "",

@@ -347,3 +347,87 @@ def test_mask_labels_and_categories_match_the_backend_rules() -> None:
 
     assert {kind.backend_label for kind in PII_KINDS.values()} <= labels
     assert labels <= set(BACKEND_LABELS)
+
+
+# --------------------------------------------------------------------------- classification
+
+
+def _classified(
+    detected: str | None, confidence: float | None, *, case_id: str = "c1"
+) -> tuple[GeneratedCase, CaseExecution]:
+    from tests.anonymization.support.models import CaseOptions
+
+    case = GeneratedCase(
+        case_id=case_id,
+        document_type="power_of_attorney",
+        filename=f"{case_id}.pdf",
+        variant=Variant.CLEAN,
+        options=CaseOptions(),
+        items=(),
+    )
+    execution = CaseExecution(
+        case_id=case_id,
+        document_type="power_of_attorney",
+        processed=True,
+        detected_document_type=detected,
+        classification_confidence=confidence,
+    )
+    return case, execution
+
+
+def test_fallback_to_the_uploaded_type_is_not_a_detection() -> None:
+    """The backend echoes the type sent on upload with confidence 0.0: never correct."""
+
+    from tests.anonymization.support.models import RunResult
+    from tests.anonymization.support.results import _classification_summary
+
+    pairs = [
+        _classified("power_of_attorney", 0.8, case_id="c1"),
+        _classified("contract", 0.7, case_id="c2"),
+        _classified("power_of_attorney", 0.0, case_id="c3"),
+        _classified("power_of_attorney", None, case_id="c4"),
+        _classified(None, None, case_id="c5"),
+    ]
+    result = RunResult(
+        config=RunConfig(),
+        cases=[case for case, _ in pairs],
+        executions=[execution for _, execution in pairs],
+    )
+
+    summary = _classification_summary(result)
+
+    assert (
+        summary["processed"],
+        summary["classified"],
+        summary["correct"],
+        summary["fallback"],
+        summary["unverified"],
+        summary["not_reported"],
+    ) == (5, 2, 1, 1, 1, 1)
+    assert summary["accuracy"] == 0.2
+    assert summary["accuracy_when_classified"] == 0.5
+    assert summary["confusion"]["power_of_attorney"] == {
+        "power_of_attorney": 1,
+        "contract": 1,
+        "(fallback)": 1,
+        "(confidence not reported)": 1,
+        "(not reported)": 1,
+    }
+
+
+def test_classifier_that_always_falls_back_scores_zero() -> None:
+    from tests.anonymization.support.models import RunResult
+    from tests.anonymization.support.results import _classification_summary
+
+    pairs = [_classified("power_of_attorney", 0.0, case_id=f"c{i}") for i in range(10)]
+    result = RunResult(
+        config=RunConfig(),
+        cases=[case for case, _ in pairs],
+        executions=[execution for _, execution in pairs],
+    )
+
+    summary = _classification_summary(result)
+
+    assert summary["accuracy"] == 0.0
+    assert summary["accuracy_when_classified"] is None
+    assert summary["fallback"] == 10
