@@ -1,3 +1,6 @@
+import uuid
+from datetime import datetime
+
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.enums.analysis import UserRole
@@ -46,3 +49,13 @@ class UserResponse(UUIDSchema, TimestampSchema):
     role: UserRole
     is_active: bool
     is_verified: bool
+    last_login_at: datetime | None = None
+
+
+class UserSummary(OrmBase):
+    """Owner of a document, analysis or profile, shown to administrators."""
+
+    id: uuid.UUID
+    email: str
+    name: str
+    surname: str | None

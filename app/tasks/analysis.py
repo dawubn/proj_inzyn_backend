@@ -13,11 +13,14 @@ from celery import Task
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
+from app.enums.admin import AnalysisStage, StageSkipReason
 from app.enums.analysis import TERMINAL_STATUSES, AnalysisStatus, ProcessingStage
-from app.enums.document import DocumentStatus
+from app.enums.document import DocumentStatus, DocumentType
 from app.models.document import Document
+from app.services.analysis_policy import completed, skipped
 from app.services.formal_report import coerce_document_type
 from app.services.formal_validation import FormalDocumentExtractor
+from app.services.system_settings import load_stage_flags_sync
 from app.tasks.celery_app import celery_app
 from app.tasks.local_ocr import (
     _cancellation_requested,
@@ -27,7 +30,8 @@ from app.tasks.local_ocr import (
 )
 
 if TYPE_CHECKING:
-    from app.enums.document import DocumentType
+    from structlog.stdlib import BoundLogger
+
     from app.models.document_analysis import DocumentAnalysis
     from app.schemas.analysis_report import ValidationIssue
     from app.services.formal_validation import FormalExtractionResult
@@ -97,6 +101,34 @@ def _analysis_checkpoint(
     return analysis
 
 
+def _detect_document_type(
+    session: Session,
+    text_content: str,
+    extraction: FormalExtractionResult,
+    fallback_type: DocumentType,
+    log: BoundLogger,
+) -> tuple[DocumentType, float, bool]:
+    """Type and confidence of the document, and whether automatic detection ran.
+
+    When an administrator turned detection off, the type chosen by the user is used as it is.
+    """
+    if not load_stage_flags_sync(session)[AnalysisStage.TYPE_DETECTION].enabled:
+        log.info("Type detection turned off by an administrator, skipping")
+        return fallback_type, (0.0 if fallback_type == DocumentType.UNKNOWN else 1.0), False
+    if not text_content:
+        return extraction.document_type, extraction.confidence, True
+
+    from app.services.classification import ClassificationService
+
+    try:
+        document_type, confidence, _ = ClassificationService().classify(text_content)
+    except Exception as cls_exc:
+        log.warning("Classification fallback used", reason=str(cls_exc))
+        return extraction.document_type, extraction.confidence, True
+    log.info("Document classified", document_type=document_type, confidence=round(confidence, 4))
+    return document_type, confidence, True
+
+
 @celery_app.task(  # type: ignore[misc]
     bind=True,
     name="app.tasks.analysis.run_analysis_task",
@@ -151,25 +183,12 @@ def run_analysis_task(self: Task, analysis_id: str) -> dict[str, Any]:
         )
 
         text_content = str(extraction.fields.get("document_text", "")).strip()
-        document_type = extraction.document_type
-        classification_confidence = extraction.confidence
-
-        if text_content:
-            from app.services.classification import ClassificationService
-
-            classifier = ClassificationService()
-            try:
-                document_type, classification_confidence, _ = classifier.classify(text_content)
-                log.info(
-                    "Document classified",
-                    document_type=document_type,
-                    confidence=round(classification_confidence, 4),
-                )
-            except Exception as cls_exc:
-                log.warning(
-                    "Classification fallback used",
-                    reason=str(cls_exc),
-                )
+        stages = dict(analysis.stages or {})
+        document_type, classification_confidence, detection_on = _detect_document_type(
+            session, text_content, extraction, fallback_type, log
+        )
+        if not detection_on:
+            stages[AnalysisStage.TYPE_DETECTION] = skipped(StageSkipReason.DISABLED_BY_ADMIN)
 
         # Re-read the state before persisting classification results.
         analysis = _analysis_checkpoint(
@@ -182,19 +201,33 @@ def run_analysis_task(self: Task, analysis_id: str) -> dict[str, Any]:
         analysis.classification_confidence = classification_confidence
         analysis.extracted_fields = extraction.fields
         analysis.status = AnalysisStatus.VALIDATING
+        if detection_on:
+            stages[AnalysisStage.TYPE_DETECTION] = completed()
 
         document = session.get(Document, analysis.document_id)
         if document is None:
             raise FileNotFoundError(f"Document {analysis.document_id} not found")
 
-        document.suggested_document_type = document_type
+        if detection_on:
+            document.suggested_document_type = document_type
         session.commit()
 
         analysis = _analysis_checkpoint(session, analysis_uuid, task_id)
         document = session.get(Document, analysis.document_id)
+        strict_rules = load_stage_flags_sync(session)[AnalysisStage.STRICT_RULES].enabled
         _validate_and_save_report(
-            session, analysis, document, document_type, classification_confidence, extraction
+            session,
+            analysis,
+            document,
+            document_type,
+            classification_confidence,
+            extraction,
+            strict_rules=strict_rules,
         )
+        stages[AnalysisStage.STRICT_RULES] = (
+            completed() if strict_rules else skipped(StageSkipReason.DISABLED_BY_ADMIN)
+        )
+        analysis.stages = {str(key): value for key, value in stages.items()}
 
         analysis.status = AnalysisStatus.COMPLETED
         analysis.processing_stage = ProcessingStage.COMPLETED
@@ -250,8 +283,12 @@ def _load_rules_for_document_type(
     session: Session,
     document_type: DocumentType,
 ) -> tuple[str | None, list[Any]]:
+    """Rules of the enabled global profile of the type.
+
+    Global profiles live only in the database. Without an enabled profile the type gets no
+    formal validation and the report says so (an administrator may have disabled it).
+    """
     from app.models.validation_profile import ValidationProfile
-    from app.services.mvp_validation_profiles import build_rule_models, get_mvp_profile_definition
 
     profile = session.execute(
         select(ValidationProfile)
@@ -267,12 +304,32 @@ def _load_rules_for_document_type(
 
     if profile:
         return profile.name, sorted(profile.rules, key=lambda rule: rule.order)
+    return None, []
 
-    fallback_profile = get_mvp_profile_definition(document_type)
-    if not fallback_profile:
-        return None, []
 
-    return fallback_profile.name, build_rule_models(fallback_profile)
+def _save_skipped_report(
+    session: Session,
+    analysis: DocumentAnalysis,
+    document: Document | None,
+    detected_type: DocumentType,
+    confidence: float,
+) -> None:
+    """Report of an analysis whose formal validation was turned off by an administrator."""
+    from app.enums.admin import StageSkipReason
+    from app.services.formal_report import resolve_document_type
+
+    requested_type = document.document_type if document else None
+    effective, type_summary = resolve_document_type(requested_type, detected_type, confidence)
+    summary: dict[str, Any] = {
+        "validation_status": "skipped",
+        "skip_reason": str(StageSkipReason.DISABLED_BY_ADMIN),
+        "validation_profile_available": False,
+        "is_complete": None,
+        "completeness_score": None,
+        "effective_document_type": effective.value,
+        **type_summary,
+    }
+    _upsert_report(session, analysis.id, [], summary)
 
 
 def _upsert_report(
@@ -315,7 +372,18 @@ def _validate_and_save_report(  # noqa: PLR0913
     detected_type: DocumentType,
     confidence: float,
     extraction: FormalExtractionResult | None = None,
+    *,
+    strict_rules: bool = True,
 ) -> None:
+    """Run the formal validation and save the report.
+
+    With `strict_rules=False` (the stage is turned off) an empty report marked as skipped
+    is saved instead.
+    """
+    if not strict_rules:
+        _save_skipped_report(session, analysis, document, detected_type, confidence)
+        return
+
     from app.models.validation_rule import ValidationRule
     from app.schemas.custom_validation_profile import PROFILE_SNAPSHOT_PARAM, ProfileSnapshot
     from app.services.custom_validation_profile import evaluate_profile_rules
@@ -356,6 +424,9 @@ def _validate_and_save_report(  # noqa: PLR0913
             custom_profile_id=str(snapshot.profile_id),
             custom_profile_revision=snapshot.revision,
         )
+    elif rules and getattr(rules[0], "profile_id", None) is not None:
+        # Lets the admin panel count the analyses of each global profile
+        summary["validation_profile_id"] = str(rules[0].profile_id)
     issues = locate_formal_issues(issues, analysis.tesseract_words or [])
     summary.update(type_summary)
     _upsert_report(session, analysis.id, issues, summary)

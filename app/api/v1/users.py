@@ -1,8 +1,11 @@
+import uuid
+
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.cookies import set_auth_cookies
 from app.api.dependencies.auth import get_current_user, require_admin
+from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.models.user import User
 from app.repositories.password_reset_token import PasswordResetTokenRepository
@@ -57,7 +60,18 @@ async def change_my_password(
     return response
 
 
-@router.get("/{user_id}", response_model=UserResponse, dependencies=[Depends(require_admin)])  # type: ignore[misc]
-async def get_user(user_id: str, _: User = Depends(require_admin)) -> UserResponse:
-    # TODO: implement via UserService
-    raise NotImplementedError
+@router.get(
+    "/{user_id}",
+    response_model=UserResponse,
+    responses={403: {"description": "Admin only"}, 404: {"description": "User not found"}},
+)  # type: ignore[misc]
+async def get_user(
+    user_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> UserResponse:
+    """Account of any user (admin only). Counters: `GET /admin/users/{user_id}`."""
+    user = await UserRepository(db).get_by_id(user_id)
+    if user is None:
+        raise NotFoundError("User not found")
+    return UserResponse.model_validate(user)

@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import structlog
 
 from app.core.config import settings
@@ -53,6 +55,8 @@ class AuthService:
         if settings.EMAIL_VERIFICATION_REQUIRED and not user.is_verified:
             raise EmailNotVerifiedError
 
+        user.last_login_at = datetime.now(UTC)
+        await self._users.update(user)
         logger.info("User logged in", user_id=str(user.id))
         return user, self.issue_tokens(user)
 

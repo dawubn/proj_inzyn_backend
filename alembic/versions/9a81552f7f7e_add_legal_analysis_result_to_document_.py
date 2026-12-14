@@ -129,3 +129,30 @@ def upgrade() -> None:
         existing_server_default=sa.text("now()"),
     )
     # ### end Alembic commands ###
+
+
+def downgrade() -> None:
+    for table in (
+        "validation_rules",
+        "validation_profiles",
+        "users",
+        "documents",
+        "document_analyses",
+        "analysis_reports",
+    ):
+        for column in ("updated_at", "created_at"):
+            op.alter_column(
+                table,
+                column,
+                existing_type=postgresql.TIMESTAMP(timezone=True),
+                nullable=True,
+                existing_server_default=sa.text("now()"),
+            )
+    op.drop_column("document_analyses", "legal_analysis_result")
+    op.drop_index(op.f("ix_analysis_reports_analysis_id"), table_name="analysis_reports")
+    op.create_index(
+        op.f("ix_analysis_reports_analysis_id"), "analysis_reports", ["analysis_id"], unique=False
+    )
+    op.create_unique_constraint(
+        "uq_analysis_reports_analysis_id", "analysis_reports", ["analysis_id"]
+    )

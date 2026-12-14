@@ -1,6 +1,7 @@
 """Translate editable profile rules into the existing validation engine contract."""
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any, cast
 
 from sqlalchemy.exc import IntegrityError
@@ -304,10 +305,14 @@ def _rule_draft(rule: ValidationRule, legacy_type: DocumentType | None) -> RuleD
 def _response(profile: ValidationProfile) -> PrivateProfileResponse:
     return PrivateProfileResponse(
         id=profile.id,
+        owner_id=profile.owner_id,
         name=profile.name,
         description=profile.description,
         document_type=profile.document_type,
         revision=profile.revision,
+        blocked_by_admin=profile.blocked_by_admin,
+        blocked_at=profile.blocked_at,
+        updated_at=profile.updated_at,
         rules=[
             _rule_draft(rule, profile.document_type)
             for rule in sorted(profile.rules, key=lambda rule: rule.order)
@@ -320,25 +325,45 @@ class CustomValidationProfileService:
         self._repo = repo
 
     async def _get(
-        self, profile_id: uuid.UUID, owner_id: uuid.UUID, *, lock: bool = False
+        self, profile_id: uuid.UUID, owner_id: uuid.UUID | None, *, lock: bool = False
     ) -> ValidationProfile:
+        """A private profile of the owner; `owner_id=None` accepts any owner (administrators)."""
         profile = await self._repo.get_owned(profile_id, owner_id, lock=lock)
         if profile is None:
             raise NotFoundError("Validation profile not found.")
         return profile
 
-    async def list(self, owner_id: uuid.UUID) -> list[ValidationProfile]:
+    async def list(self, owner_id: uuid.UUID | None) -> list[ValidationProfile]:
+        """Private profiles of the owner, or of every user when `owner_id` is None."""
         return await self._repo.list_owned(owner_id)
 
-    async def get(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> PrivateProfileResponse:
+    async def get(
+        self, profile_id: uuid.UUID, owner_id: uuid.UUID | None
+    ) -> PrivateProfileResponse:
         return _response(await self._get(profile_id, owner_id))
 
-    async def _flush(self) -> None:
+    async def get_model(self, profile_id: uuid.UUID) -> ValidationProfile:
+        """Any private profile, for administrators."""
+        return await self._get(profile_id, None)
+
+    async def set_blocked(self, profile_id: uuid.UUID, *, blocked: bool) -> ValidationProfile:
+        """Block or unblock a private profile. Saving the profile by its owner keeps the flag."""
+        profile = await self._get(profile_id, None, lock=True)
+        if profile.blocked_by_admin != blocked:
+            profile.blocked_by_admin = blocked
+            profile.blocked_at = datetime.now(UTC) if blocked else None
+            await self._repo.session.flush()
+            await self._repo.session.refresh(profile, attribute_names=["updated_at"])
+        return profile
+
+    async def _flush(self, profile: ValidationProfile) -> None:
         try:
             await self._repo.session.flush()
         except IntegrityError as exc:
             await self._repo.session.rollback()
             raise ConflictError("You already have a profile with that name.") from exc
+        # Timestamps are set by the database; load them for the response
+        await self._repo.session.refresh(profile, attribute_names=["created_at", "updated_at"])
 
     async def create(
         self, data: PrivateProfileWrite, owner_id: uuid.UUID
@@ -352,11 +377,11 @@ class CustomValidationProfileService:
             rules=_write_rules(_compile_profile(data)),
         )
         self._repo.session.add(profile)
-        await self._flush()
+        await self._flush(profile)
         return _response(profile)
 
     async def update(
-        self, profile_id: uuid.UUID, data: PrivateProfileUpdate, owner_id: uuid.UUID
+        self, profile_id: uuid.UUID, data: PrivateProfileUpdate, owner_id: uuid.UUID | None
     ) -> PrivateProfileResponse:
         profile = await self._get(profile_id, owner_id, lock=True)
         if profile.revision != data.revision:
@@ -367,15 +392,21 @@ class CustomValidationProfileService:
         profile.document_type = data.document_type
         profile.revision += 1
         profile.rules = rules
-        await self._flush()
+        await self._flush(profile)
         return _response(profile)
 
-    async def delete(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> None:
+    async def delete(self, profile_id: uuid.UUID, owner_id: uuid.UUID | None) -> ValidationProfile:
         profile = await self._get(profile_id, owner_id, lock=True)
         await self._repo.delete(profile)
+        return profile
 
-    async def snapshot(self, profile_id: uuid.UUID, owner_id: uuid.UUID) -> ProfileSnapshot:
+    async def snapshot(self, profile_id: uuid.UUID, owner_id: uuid.UUID | None) -> ProfileSnapshot:
         profile = await self._get(profile_id, owner_id)
+        if profile.blocked_by_admin:
+            raise ConflictError(
+                "This profile was blocked by an administrator and cannot be used.",
+                code="profile_blocked",
+            )
         return ProfileSnapshot(
             profile_id=profile.id,
             name=profile.name,

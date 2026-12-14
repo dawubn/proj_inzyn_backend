@@ -243,9 +243,11 @@ Protection against spam and abuse:
 | Method | Path | Description | Access |
 |--------|------|-------------|--------|
 | POST | `/api/v1/documents` | Upload a document (PDF/JPG/PNG) | Owner |
+| GET | `/api/v1/documents` | List documents (paginated); admins: `?scope=all` or `?owner_id=` | Owner, Admin |
 | GET | `/api/v1/documents/{document_id}` | Get document details | Owner, Admin |
-| DELETE | `/api/v1/documents/{document_id}` | Delete document | Owner |
-| GET | `/api/v1/documents/admin/all` | List all documents (paginated) | Admin only |
+| PATCH | `/api/v1/documents/{document_id}` | Change document type or description | Owner, Admin |
+| DELETE | `/api/v1/documents/{document_id}` | Delete document | Owner, Admin |
+| GET | `/api/v1/documents/admin/all` | Deprecated: use `GET /documents?scope=all` | Admin only |
 
 ### Redactions & OCR Analysis
 | Method | Path | Description | Response | Access |
@@ -256,10 +258,10 @@ Protection against spam and abuse:
 | POST | `/api/v1/redactions/azure-ocr` | Async Azure OCR only | Analysis ID (HTTP 202) | Owner |
 | POST | `/api/v1/redactions/legal-analysis` | Async full pipeline + legal analysis (LLM) | Analysis ID (HTTP 202) | Owner |
 | GET | `/api/v1/redactions/options` | What can be configured when an analysis is started | Categories and AI models | Any user |
-| GET | `/api/v1/redactions` | List user's analyses | Analyses list | Owner |
+| GET | `/api/v1/redactions` | List analyses; admins: `?scope=all` or `?owner_id=` | Analyses list (`X-Total-Count`) | Owner, Admin |
 | GET | `/api/v1/redactions/{analysis_id}` | Get analysis status & results | Analysis details | Owner, Admin |
-| DELETE | `/api/v1/redactions/{analysis_id}` | Delete analysis | HTTP 204 | Owner |
-| GET | `/api/v1/redactions/admin/all` | List all analyses (all users) | Analyses list | Admin only |
+| DELETE | `/api/v1/redactions/{analysis_id}` | Delete analysis | HTTP 204 | Owner, Admin |
+| GET | `/api/v1/redactions/admin/all` | Deprecated: use `GET /admin/analyses` | Analyses list | Admin only |
 
 ### Synchronous Redaction (`POST /api/v1/redactions`)
 
@@ -376,8 +378,12 @@ curl -X GET http://localhost:8000/api/v1/redactions/$ANALYSIS_ID \
 ### Access Control
 
 - **Non-admin users**: Can only access their own documents and analyses
-- **Admin users**: Full access to all documents and analyses across all users
+- **Admin users**: Full access to all documents, analyses and private profiles across all
+  users; changes they make to other users' data are recorded in the change history
 - **Attempting unauthorized access**: Returns 404 NotFound (not 403 for security)
+
+The admin panel (AI models, analysis stages, global profiles, users, change history and the
+log viewer) is described in [docs/admin-panel-api.md](docs/admin-panel-api.md).
 
 Every account is created with the `user` role; the role cannot be chosen at registration.
 To make an existing account an admin:

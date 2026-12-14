@@ -127,6 +127,14 @@ class Settings(BaseSettings):
 
     # Logging
     LOG_LEVEL: str = "INFO"
+    # Besides stdout, log records are written as JSON lines to one file per service and
+    # day, read by the log viewer of the admin panel. LOG_DIR defaults to STORAGE_PATH/logs,
+    # which the API and the worker share
+    LOG_FILE_ENABLED: bool = True
+    LOG_DIR: str | None = None
+    LOG_RETENTION_DAYS: int = 7
+    # Name of the process in the file name and the log viewer; detected when empty
+    LOG_SERVICE_NAME: str | None = None
 
     # Local OCR / Redaction
     LOCAL_OCR_LANG: str = "pol+eng"
@@ -157,6 +165,10 @@ class Settings(BaseSettings):
     def ai_models(self) -> list[str]:
         """Selectable models, always including the default one, without duplicates."""
         return list(dict.fromkeys([self.AZURE_OPENAI_DEFAULT_MODEL, *self.AZURE_OPENAI_MODELS]))
+
+    @property
+    def log_dir(self) -> str:
+        return self.LOG_DIR or f"{self.STORAGE_PATH.rstrip('/')}/logs"
 
     @property
     def max_upload_size_bytes(self) -> int:

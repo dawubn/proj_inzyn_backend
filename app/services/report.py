@@ -10,7 +10,6 @@ from app.repositories.validation_profile import ValidationProfileRepository
 from app.services.formal_issue_locator import locate_formal_issues
 from app.services.formal_report import FormalValidationService, resolve_document_type
 from app.services.formal_validation import FormalDocumentExtractor
-from app.services.mvp_validation_profiles import build_rule_models, get_mvp_profile_definition
 
 
 class ReportService:
@@ -39,17 +38,18 @@ class ReportService:
         )
         extraction = FormalDocumentExtractor().extract(analysis.ocr_raw_result, effective)
         analysis.extracted_fields = extraction.fields
+        # Global profiles live only in the database; a disabled one is not used
         profile = await self._profiles.get_active_by_document_type(effective)
         profile_name: str | None
         if profile:
             profile_name, rules = profile.name, sorted(profile.rules, key=lambda rule: rule.order)
         else:
-            fallback = get_mvp_profile_definition(effective)
-            profile_name = fallback.name if fallback else None
-            rules = build_rule_models(fallback) if fallback else []
+            profile_name, rules = None, []
         issues, summary = FormalValidationService().build_report(
             rules, extraction.fields, profile_name, effective
         )
+        if profile:
+            summary["validation_profile_id"] = str(profile.id)
         issues = locate_formal_issues(issues, analysis.tesseract_words or [])
         summary.update(type_summary)
 
