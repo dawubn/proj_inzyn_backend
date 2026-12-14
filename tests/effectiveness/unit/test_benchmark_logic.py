@@ -6,7 +6,7 @@ None of these tests contacts a backend or spends OCR/LLM credits.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -41,6 +41,7 @@ from tests.effectiveness.support.scoring import classify_absence, evaluate_field
 from tests.effectiveness.support.stats import clustered_interval, wilson_interval
 
 FAKE_TOKEN = "fake-token"
+
 
 # --------------------------------------------------------------------------- scoring
 
@@ -219,9 +220,7 @@ def test_ai_analysis_check_accepts_what_was_requested(
 @pytest.mark.parametrize(
     "payload",
     [
-        # Unknown query parameter: the backend ran the LLM anyway.
         {"options": {"ai_analysis_enabled": True}, "legal_analysis_result": {"skipped": False}},
-        # Older backend that reports nothing: the flag cannot be verified.
         {"legal_analysis_result": {"summary": "x"}},
     ],
 )
@@ -234,7 +233,6 @@ def test_ai_analysis_check_rejects_an_ignored_flag(payload: dict[str, Any]) -> N
 
 
 def _result_with(analyses: list[AnalysisResult]) -> BenchmarkResult:
-    # Metrics are not refreshed: duplicated records must not crash the failure report.
     cases = [GeneratedCase(f"c{i}", "contract", f"c{i}.pdf", ()) for i in (1, 2)]
     result = BenchmarkResult(config=RunConfig(), cases=cases)
     result.analyses = analyses
@@ -263,35 +261,83 @@ def test_summary_requires_the_failures_it_prints(
     assert "Benchmark: FAILED" in output
     assert "Results or chart could not be saved." in output
     with pytest.raises(TypeError):
-        write_summary(RunPaths(tmp_path), result)  # type: ignore[call-arg]
+        cast(Any, write_summary)(RunPaths(tmp_path), result)
 
 
 # --------------------------------------------------------------------------- classification
 
 
+def _poa_case_result(
+    case_id: str, payload: dict[str, Any], *, processed: bool = True
+) -> AnalysisResult:
+    return AnalysisResult(
+        case_id, "power_of_attorney", processed=processed, analysis_payload=payload
+    )
+
+
+def _poa_benchmark(count: int) -> BenchmarkResult:
+    cases = [
+        GeneratedCase(f"c{i}", "power_of_attorney", f"c{i}.pdf", ()) for i in range(1, count + 1)
+    ]
+    return BenchmarkResult(config=RunConfig(), cases=cases)
+
+
 def test_classification_normalizes_names_and_counts_missing_types() -> None:
-    cases = [GeneratedCase(f"c{i}", "power_of_attorney", f"c{i}.pdf", ()) for i in (1, 2, 3)]
-    result = BenchmarkResult(config=RunConfig(), cases=cases)
+    result = _poa_benchmark(3)
     result.analyses = [
-        AnalysisResult(
+        _poa_case_result(
             "c1",
-            "power_of_attorney",
-            processed=True,
-            analysis_payload={"detected_document_type": "Power of Attorney"},
+            {"detected_document_type": "Power of Attorney", "classification_confidence": 0.9},
         ),
-        AnalysisResult(
+        _poa_case_result(
             "c2",
-            "power_of_attorney",
-            processed=True,
-            analysis_payload={"detected_document_type": "contract"},
+            {"detected_document_type": "contract", "classification_confidence": 0.8},
         ),
-        AnalysisResult("c3", "power_of_attorney", processed=True, analysis_payload={}),
+        _poa_case_result("c3", {}),
     ]
 
     summary = classification_summary(result)
 
     assert (summary["correct"], summary["not_reported"], summary["processed"]) == (1, 1, 3)
+    assert summary["classified"] == 2
     assert normalize_document_type(" POWER-of attorney ") == "power_of_attorney"
+
+
+def test_classification_does_not_count_fallback_or_unverified_as_correct() -> None:
+    result = _poa_benchmark(2)
+    result.analyses = [
+        _poa_case_result(
+            "c1",
+            {"detected_document_type": "power_of_attorney", "classification_confidence": 0.0},
+        ),
+        _poa_case_result("c2", {"detected_document_type": "power_of_attorney"}),
+    ]
+
+    summary = classification_summary(result)
+
+    assert summary["correct"] == 0
+    assert summary["fallback"] == 1
+    assert summary["unverified"] == 1
+    assert summary["accuracy"] == 0.0
+
+
+def test_classification_accepts_camel_case_confidence_and_ignores_booleans() -> None:
+    result = _poa_benchmark(2)
+    result.analyses = [
+        _poa_case_result(
+            "c1",
+            {"detected_document_type": "power_of_attorney", "classificationConfidence": 0.7},
+        ),
+        _poa_case_result(
+            "c2",
+            {"detected_document_type": "power_of_attorney", "classification_confidence": True},
+        ),
+    ]
+
+    summary = classification_summary(result)
+
+    assert summary["correct"] == 1
+    assert summary["unverified"] == 1
 
 
 # --------------------------------------------------------------------------- intervals
@@ -308,7 +354,6 @@ def test_clustered_interval_matches_wilson_for_independent_documents() -> None:
 
 
 def test_clustered_interval_is_wider_when_errors_come_in_whole_documents() -> None:
-    # 10 documents x 10 fields; one document misses everything.
     clustered = clustered_interval([(10, 10)] * 9 + [(0, 10)])
     independent = wilson_interval(90, 100)
 
@@ -324,7 +369,6 @@ def test_clustered_interval_at_100_percent_counts_documents() -> None:
 @pytest.mark.parametrize(
     ("worse", "better"),
     [
-        # The review's case: 60 documents x 20 values.
         ([(19, 20)] + [(20, 20)] * 59, [(20, 20)] * 60),
         ([(19, 20), (19, 20)] + [(20, 20)] * 58, [(19, 20)] + [(20, 20)] * 59),
         ([(0, 20)] + [(20, 20)] * 59, [(19, 20)] + [(20, 20)] * 59),
