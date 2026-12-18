@@ -148,12 +148,19 @@ def test_every_concrete_classifier_category_has_a_profile(dtype):
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda c: c["type"])
-def test_worker_loads_builtin_profile_without_database_seed(case):
+def test_builtin_profile_covers_the_catalog_fields(case):
+    profile = get_mvp_profile_definition(DocumentType(case["type"]))
+    assert profile is not None
+    assert {r.field_name for r in profile.rules} >= {key for key, _, _ in case["rows"]}
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c["type"])
+def test_worker_has_no_code_fallback_without_an_enabled_profile(case):
+    # Global profiles live in the database (seeded by migrations); a disabled one is not
+    # replaced by the definitions in code
     session = MagicMock()
     session.execute.return_value.scalar_one_or_none.return_value = None
-    name, rules = _load_rules_for_document_type(session, DocumentType(case["type"]))
-    assert name and rules
-    assert {r.field_name for r in rules} >= {key for key, _, _ in case["rows"]}
+    assert _load_rules_for_document_type(session, DocumentType(case["type"])) == (None, [])
 
 
 def test_explicit_empty_bilingual_caption_is_not_a_name():

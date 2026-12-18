@@ -37,11 +37,18 @@ async def test_service_and_worker_build_identical_reports(
         classification_confidence=confidence,
     )
     document = Document(document_type=coerce_document_type(requested))
+    # Global profiles come only from the database; here it holds the built-in definition
     definition = get_mvp_profile_definition(expected)
-    name = definition.name if definition else None
-    rules = build_rule_models(definition) if definition else []
+    profile = None
+    if definition:
+        profile_id = uuid.uuid4()
+        profile = ValidationProfile(
+            id=profile_id, name=definition.name, rules=build_rule_models(definition, profile_id)
+        )
+    name = profile.name if profile else None
+    rules = sorted(profile.rules, key=lambda rule: rule.order) if profile else []
     profiles = AsyncMock()
-    profiles.get_active_by_document_type.return_value = None
+    profiles.get_active_by_document_type.return_value = profile
     reports = AsyncMock()
     reports.create.side_effect = lambda report: report
     service = ReportService(
@@ -135,3 +142,24 @@ def test_no_text_is_review_with_unknown_completeness():
     assert summary["is_complete"] is None
     assert summary["completeness_score"] is None
     assert summary["validation_status"] == "indeterminate"
+
+
+@pytest.mark.asyncio
+async def test_service_without_enabled_profile_does_not_fall_back_to_code():
+    analysis = DocumentAnalysis(
+        id=uuid.uuid4(), document_id=uuid.uuid4(), ocr_raw_result=azure(FULL)
+    )
+    profiles = AsyncMock()
+    profiles.get_active_by_document_type.return_value = None
+    reports = AsyncMock()
+    reports.create.side_effect = lambda report: report
+    report = await ReportService(
+        reports,
+        AsyncMock(get_by_id=AsyncMock(return_value=analysis)),
+        AsyncMock(get_by_id=AsyncMock(return_value=Document(document_type=DocumentType.INVOICE))),
+        profiles,
+    ).build_report(analysis.id)
+    assert report.summary is not None
+    assert report.summary["profile_name"] is None
+    assert report.summary["validation_profile_available"] is False
+    assert "validation_profile_id" not in report.summary

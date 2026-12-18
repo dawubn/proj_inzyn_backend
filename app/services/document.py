@@ -56,28 +56,36 @@ class DocumentService:
     async def update_document_type(
         self,
         document_id: uuid.UUID,
-        owner_id: uuid.UUID,
+        owner_id: uuid.UUID | None,
         document_type: DocumentType,
     ) -> Document:
-        doc = await self._docs.get_by_id(document_id)
-        if not doc:
-            raise NotFoundError("Document not found")
-        if doc.owner_id != owner_id:
-            raise ForbiddenError("You do not own this document")
+        """`owner_id=None` skips the ownership check (administrators)."""
+        doc = await self._get_for_change(document_id, owner_id)
         return await self._docs.update_document_type(doc, document_type)
 
     async def update_suggested_document_type(
         self,
         document_id: uuid.UUID,
-        owner_id: uuid.UUID,
+        owner_id: uuid.UUID | None,
         suggested_document_type: str | None,
     ) -> Document:
+        doc = await self._get_for_change(document_id, owner_id)
+        return await self._docs.update_suggested_document_type(doc, suggested_document_type)
+
+    async def update_description(
+        self, document_id: uuid.UUID, owner_id: uuid.UUID | None, description: str | None
+    ) -> Document:
+        doc = await self._get_for_change(document_id, owner_id)
+        doc.description = description
+        return await self._docs.update(doc)
+
+    async def _get_for_change(self, document_id: uuid.UUID, owner_id: uuid.UUID | None) -> Document:
         doc = await self._docs.get_by_id(document_id)
         if not doc:
             raise NotFoundError("Document not found")
-        if doc.owner_id != owner_id:
+        if owner_id is not None and doc.owner_id != owner_id:
             raise ForbiddenError("You do not own this document")
-        return await self._docs.update_suggested_document_type(doc, suggested_document_type)
+        return doc
 
     async def get_or_raise(
         self, document_id: uuid.UUID, owner_id: uuid.UUID | None = None

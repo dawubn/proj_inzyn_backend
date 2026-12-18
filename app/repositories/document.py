@@ -2,6 +2,7 @@ import uuid
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.enums.document import DocumentStatus, DocumentType
 from app.models.document import Document
@@ -25,8 +26,33 @@ class DocumentRepository(BaseRepository[Document]):
         return await self._paginate(stmt, offset=offset, limit=limit)
 
     async def list_all(self, *, offset: int = 0, limit: int = 20) -> tuple[list[Document], int]:
-        stmt = select(Document).order_by(Document.created_at.desc())
+        return await self.list_documents(None, offset=offset, limit=limit)
+
+    async def list_documents(
+        self,
+        owner_id: uuid.UUID | None,
+        *,
+        offset: int = 0,
+        limit: int = 20,
+        search: str | None = None,
+    ) -> tuple[list[Document], int]:
+        """Newest first, with the owner loaded. `owner_id=None` lists every user's documents."""
+        stmt = (
+            select(Document)
+            .options(selectinload(Document.owner))
+            .order_by(Document.created_at.desc(), Document.id.desc())
+        )
+        if owner_id is not None:
+            stmt = stmt.where(Document.owner_id == owner_id)
+        if search:
+            stmt = stmt.where(Document.original_filename.ilike(f"%{search}%"))
         return await self._paginate(stmt, offset=offset, limit=limit)
+
+    async def get_with_owner(self, document_id: uuid.UUID) -> Document | None:
+        result = await self.session.execute(
+            select(Document).options(selectinload(Document.owner)).where(Document.id == document_id)
+        )
+        return result.scalar_one_or_none()
 
     async def update_status(self, document: Document, status: DocumentStatus) -> Document:
         document.status = status

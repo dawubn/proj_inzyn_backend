@@ -111,5 +111,7 @@ def test_ai_analysis_turned_off_skips_the_model() -> None:
         "applicable_laws": [],
         "skipped": True,
         "model": None,
+        "skip_reason": "disabled_by_user",
     }
     assert analysis.processing_stage == ProcessingStage.COMPLETED
+    assert analysis.stages["ai_analysis"] == {"status": "skipped", "reason": "disabled_by_user"}

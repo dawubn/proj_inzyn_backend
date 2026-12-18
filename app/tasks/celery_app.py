@@ -1,6 +1,10 @@
 from celery import Celery
 
 from app.core.config import settings
+from app.core.logging import configure_logging
+
+# Workers write to the same log files as the API, read by the admin panel
+configure_logging()
 
 celery_app = Celery(
     "cerber_doc",

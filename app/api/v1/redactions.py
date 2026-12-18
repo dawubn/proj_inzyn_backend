@@ -3,23 +3,29 @@ from __future__ import annotations
 import asyncio
 import uuid
 from pathlib import Path
+from typing import TypeVar
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from fastapi.responses import FileResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.dependencies.auth import get_current_user
+from app.api.dependencies.auth import get_current_user, require_admin
+from app.api.dependencies.scope import OwnerFilter, access_owner_id, owner_filter
 from app.core.ai_models import AI_MODEL_PROFILES, TEST_DOCUMENT, TEST_ISSUES_TOTAL
 from app.core.config import settings
-from app.core.exceptions import ConflictError, ForbiddenError, NotFoundError, ValidationError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.session import get_db
+from app.enums.admin import AnalysisStage, AuditAction, AuditEntityType
 from app.enums.analysis import TERMINAL_STATUSES, RedactionCategory, UserRole
 from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
 from app.models.user import User
 from app.repositories.document import DocumentRepository
-from app.repositories.document_analysis import DocumentAnalysisRepository
+from app.repositories.document_analysis import (
+    AnalysisFilters,
+    AnalysisRow,
+    DocumentAnalysisRepository,
+)
 from app.schemas.analysis_options import (
     ALL_REDACTION_CATEGORIES,
     AiModelOption,
@@ -35,9 +41,17 @@ from app.schemas.document_analysis import (
     PagesManifestResponse,
     TriggerAnalysisResponse,
 )
+from app.schemas.user import UserSummary
+from app.services.admin_audit import AdminAuditService
+from app.services.analysis_policy import apply_admin_policy
 from app.services.document import DocumentService
 from app.services.document_analysis import DocumentAnalysisService
+from app.services.global_notices import restriction_notices
 from app.services.page_preview import PagePreviewService, PreviewSize, PreviewVariant
+from app.services.system_settings import SystemSettingsService
+
+# A list response or its subclass with the full results
+ListItemT = TypeVar("ListItemT", bound=DocumentAnalysisListResponse)
 
 router = APIRouter()
 
@@ -72,8 +86,12 @@ async def _get_or_upload_document(
     file: UploadFile | None,
     current_user: User,
     doc_svc: DocumentService,
-) -> uuid.UUID:
-    """Resolve an owned document or upload a new one."""
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """Resolve an owned document or upload a new one. Returns the document and its owner.
+
+    Administrators may pass the document of another user; the analysis then goes to
+    that user's queue and history.
+    """
     if document_id is not None and file is not None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -81,8 +99,8 @@ async def _get_or_upload_document(
         )
 
     if document_id is not None:
-        await doc_svc.get_or_raise(document_id, current_user.id)
-        return document_id
+        doc = await doc_svc.get_or_raise(document_id, access_owner_id(current_user))
+        return document_id, doc.owner_id
 
     if file is not None:
         content = await file.read()
@@ -93,7 +111,7 @@ async def _get_or_upload_document(
             content_type=file.content_type or "application/octet-stream",
             metadata=DocumentCreate(),
         )
-        return doc.id
+        return doc.id, current_user.id
 
     raise HTTPException(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -146,10 +164,11 @@ def _analysis_options(
         None, description="AI model for the legal analysis; the default one when omitted"
     ),
 ) -> AnalysisOptions:
-    """Build the options of a new analysis from the request, rejecting unknown models."""
-    if ai_analysis and ai_model is not None and ai_model not in settings.ai_models:
-        raise ValidationError(f"AI model '{ai_model}' is not available")
+    """Build the options of a new analysis from the request.
 
+    The model and the stages are checked against the administrator's settings when the
+    analysis is queued (apply_admin_policy).
+    """
     try:
         return AnalysisOptions(
             anonymization_enabled=anonymize,
@@ -159,8 +178,7 @@ def _analysis_options(
                 else redaction_categories
             ),
             ai_analysis_enabled=ai_analysis,
-            # Stored resolved, so the analysis keeps its model when the default changes
-            ai_model=ai_model or settings.AZURE_OPENAI_DEFAULT_MODEL,
+            ai_model=ai_model,
         )
     except ValueError as exc:
         raise ValidationError(
@@ -216,13 +234,13 @@ async def trigger_local_ocr_async(
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
 ) -> TriggerAnalysisResponse:
     """Queue local OCR processing for an existing or uploaded document."""
-    doc_id = await _get_or_upload_document(
+    doc_id, owner_id = await _get_or_upload_document(
         document_id,
         file,
         current_user,
         doc_svc,
     )
-    analysis = await analysis_svc.trigger_local_ocr(doc_id, current_user.id)
+    analysis = await analysis_svc.trigger_local_ocr(doc_id, owner_id)
     return await _trigger_response(analysis, analysis_svc)
 
 
@@ -240,7 +258,7 @@ async def trigger_full_ocr(
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
 ) -> TriggerAnalysisResponse:
     """Queue local OCR, redaction and Azure OCR processing."""
-    doc_id = await _get_or_upload_document(
+    doc_id, owner_id = await _get_or_upload_document(
         document_id,
         file,
         current_user,
@@ -248,7 +266,7 @@ async def trigger_full_ocr(
     )
     analysis = await analysis_svc.trigger_analysis_with_redaction(
         doc_id,
-        current_user.id,
+        owner_id,
     )
     return await _trigger_response(analysis, analysis_svc)
 
@@ -267,13 +285,13 @@ async def trigger_azure_ocr(
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
 ) -> TriggerAnalysisResponse:
     """Queue Azure OCR processing without local OCR or redaction."""
-    doc_id = await _get_or_upload_document(
+    doc_id, owner_id = await _get_or_upload_document(
         document_id,
         file,
         current_user,
         doc_svc,
     )
-    analysis = await analysis_svc.trigger_azure_ocr(doc_id, current_user.id)
+    analysis = await analysis_svc.trigger_azure_ocr(doc_id, owner_id)
     return await _trigger_response(analysis, analysis_svc)
 
 
@@ -291,24 +309,48 @@ async def trigger_legal_analysis(  # noqa: PLR0913 - FastAPI dependencies
     current_user: User = Depends(get_current_user),
     doc_svc: DocumentService = Depends(_document_service),
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
+    db: AsyncSession = Depends(get_db),
 ) -> TriggerAnalysisResponse:
     """Queue local OCR, redaction, Azure OCR and legal processing.
 
     Without the option parameters the full pipeline runs: all kinds of personal data
-    are masked and the legal analysis uses the default AI model.
+    are masked and the legal analysis uses the default AI model. Stages turned off by an
+    administrator are marked as skipped; skipping a stage the administrator requires or
+    picking a disabled model answers 422 (codes: anonymization_required,
+    ai_analysis_required, document_type_required).
+
+    Administrators may start the analysis on another user's document (`document_id`);
+    it runs in the owner's queue and may use the owner's private profile.
     """
     if validation_profile_id is not None and document_id is None:
         raise ValidationError("Upload the document before choosing a custom profile.")
 
-    doc_id = await _get_or_upload_document(
+    options, stages = await apply_admin_policy(db, options)
+    doc_id, owner_id = await _get_or_upload_document(
         document_id,
         file,
         current_user,
         doc_svc,
     )
     analysis = await analysis_svc.trigger_legal_analysis(
-        doc_id, current_user.id, options, validation_profile_id=validation_profile_id
+        doc_id,
+        owner_id,
+        options,
+        validation_profile_id=validation_profile_id,
+        requested_by_id=current_user.id,
+        stages=stages,
     )
+    if owner_id != current_user.id:
+        doc = await doc_svc.get_or_raise(doc_id)
+        await AdminAuditService(db).record(
+            current_user,
+            AuditAction.STARTED,
+            AuditEntityType.ANALYSIS,
+            analysis.id,
+            label=doc.original_filename,
+            target_user_id=owner_id,
+            details={"document_id": str(doc_id)},
+        )
     return await _trigger_response(analysis, analysis_svc)
 
 
@@ -319,40 +361,74 @@ async def trigger_legal_analysis(  # noqa: PLR0913 - FastAPI dependencies
 )  # type: ignore[misc]
 async def get_analysis_options(
     _current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> AnalysisOptionsResponse:
-    """Describe what can be configured when an analysis is started."""
+    """Describe what can be configured when an analysis is started.
+
+    Models disabled by an administrator are left out. The stage flags say which switches
+    the settings panel shows: a stage that is off for everyone or required cannot be
+    changed by the user.
+    """
+    system = SystemSettingsService(db)
+    flags = await system.stage_flags()
+    models = await system.available_models()
+    ai = flags[AnalysisStage.AI_ANALYSIS]
+    anonymization = flags[AnalysisStage.ANONYMIZATION]
     return AnalysisOptionsResponse(
         redaction_categories=list(ALL_REDACTION_CATEGORIES),
-        ai_analysis_available=settings.ai_analysis_available,
-        ai_models=[_ai_model_option(name) for name in settings.ai_models],
-        default_ai_model=settings.AZURE_OPENAI_DEFAULT_MODEL,
+        ai_analysis_available=settings.ai_analysis_available and ai.enabled and bool(models),
+        ai_models=[_ai_model_option(model.name) for model in models],
+        default_ai_model=models[0].name if models else settings.AZURE_OPENAI_DEFAULT_MODEL,
+        anonymization_enabled=anonymization.enabled,
+        anonymization_can_be_disabled=anonymization.user_can_skip,
+        ai_analysis_can_be_disabled=ai.user_can_skip,
+        type_detection_enabled=flags[AnalysisStage.TYPE_DETECTION].enabled,
+        strict_rules_enabled=flags[AnalysisStage.STRICT_RULES].enabled,
+        notices=await restriction_notices(db),
     )
+
+
+# TypeVar instead of `def f[T]`: the pre-commit hooks may run on Python 3.10
+def _list_item(row: AnalysisRow, response_cls: type[ListItemT]) -> ListItemT:
+    item = response_cls.model_validate(row.analysis)
+    item.owner = UserSummary.model_validate(row.owner)
+    item.document_filename = row.document_filename
+    item.formal_error_count = row.formal_error_count
+    item.formal_warning_count = row.formal_warning_count
+    return item
 
 
 @router.get(
     "",
     response_model=list[DocumentAnalysisListResponse],
-    responses={401: COMMON_RESPONSES[401]},
+    responses={401: COMMON_RESPONSES[401], 403: COMMON_RESPONSES[403]},
 )  # type: ignore[misc]
-async def list_redactions(
-    current_user: User = Depends(get_current_user),
+async def list_redactions(  # noqa: PLR0913 - FastAPI dependencies
+    response: Response,
+    owners: OwnerFilter = Depends(owner_filter),
+    document_id: uuid.UUID | None = Query(None, description="Only analyses of this document"),
+    limit: int | None = Query(None, ge=1, le=500, description="At most this many items"),
+    offset: int = Query(0, ge=0),
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
+    db: AsyncSession = Depends(get_db),
 ) -> list[DocumentAnalysisListResponse]:
-    """List the current user's processing requests."""
-    stmt = (
-        select(DocumentAnalysis)
-        .join(Document, DocumentAnalysis.document_id == Document.id)
-        .where(Document.owner_id == current_user.id)
-        .order_by(DocumentAnalysis.created_at.desc())
+    """List processing requests, newest first, with their owner and document name.
+
+    Users get their own; administrators can add `scope=all` or `owner_id`. Without
+    `limit` every item is returned; the total is in the X-Total-Count header.
+    """
+    rows, total = await DocumentAnalysisRepository(db).list_with_context(
+        AnalysisFilters(owner_id=owners.owner_id, document_id=document_id),
+        offset=offset,
+        limit=limit,
     )
-    result = await analysis_svc._analyses.session.execute(stmt)
-    analyses = list(result.scalars().all())
+    response.headers["X-Total-Count"] = str(total)
 
     responses: list[DocumentAnalysisListResponse] = []
-    for analysis in analyses:
-        response = DocumentAnalysisListResponse.model_validate(analysis)
-        response.queue_position = await analysis_svc.get_queue_position(analysis)
-        responses.append(response)
+    for row in rows:
+        item = _list_item(row, DocumentAnalysisListResponse)
+        item.queue_position = await analysis_svc.get_queue_position(row.analysis)
+        responses.append(item)
 
     return responses
 
@@ -361,22 +437,25 @@ async def list_redactions(
     "/admin/all",
     response_model=list[DocumentAnalysisResponse],
     responses={401: COMMON_RESPONSES[401], 403: COMMON_RESPONSES[403]},
+    deprecated=True,
 )  # type: ignore[misc]
 async def list_all_redactions_admin(
-    current_user: User = Depends(get_current_user),
+    _admin: User = Depends(require_admin),
     analysis_svc: DocumentAnalysisService = Depends(_analysis_service),
+    db: AsyncSession = Depends(get_db),
 ) -> list[DocumentAnalysisResponse]:
-    """List processing requests across all users; admin only."""
-    if current_user.role != UserRole.ADMIN:
-        raise ForbiddenError("Only admins can access this endpoint")
+    """List processing requests across all users; admin only.
 
-    stmt = select(DocumentAnalysis).order_by(DocumentAnalysis.created_at.desc())
-    result = await analysis_svc._analyses.session.execute(stmt)
-    analyses = list(result.scalars().all())
-
+    Use `GET /admin/analyses` (paginated) or `GET /redactions?scope=all` instead.
+    """
+    rows, _ = await DocumentAnalysisRepository(db).list_with_context(
+        AnalysisFilters(), offset=0, limit=None
+    )
     responses: list[DocumentAnalysisResponse] = []
-    for analysis in analyses:
-        responses.append(await _detail_response(analysis, analysis_svc))
+    for row in rows:
+        item = _list_item(row, DocumentAnalysisResponse)
+        item.queue_position = await analysis_svc.get_queue_position(row.analysis)
+        responses.append(item)
 
     return responses
 
@@ -401,6 +480,14 @@ async def cancel_redaction(
     owner_id = None if current_user.role == UserRole.ADMIN else current_user.id
 
     analysis = await svc.cancel_processing(analysis_id, owner_id)
+    if analysis.owner_id != current_user.id:
+        await AdminAuditService(svc._analyses.session).record(
+            current_user,
+            AuditAction.CANCELLED,
+            AuditEntityType.ANALYSIS,
+            analysis.id,
+            target_user_id=analysis.owner_id,
+        )
     return await _detail_response(analysis, svc)
 
 
@@ -498,7 +585,7 @@ async def delete_redaction(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Delete finished processing; only the document owner can delete."""
+    """Delete finished processing; the document owner or an administrator."""
     repo = DocumentAnalysisRepository(db)
 
     analysis = await repo.get_by_id(analysis_id)
@@ -506,7 +593,8 @@ async def delete_redaction(
         raise NotFoundError("Analysis not found")
 
     doc = await db.get(Document, analysis.document_id)
-    if not doc or doc.owner_id != current_user.id:
+    owner_id = access_owner_id(current_user)
+    if not doc or (owner_id is not None and doc.owner_id != owner_id):
         raise NotFoundError("Analysis not found")
 
     await repo.lock_owner(analysis.owner_id)
@@ -524,4 +612,13 @@ async def delete_redaction(
         str(locked_analysis.id),
     ).delete()
 
+    if doc.owner_id != current_user.id:
+        await AdminAuditService(db).record(
+            current_user,
+            AuditAction.DELETED,
+            AuditEntityType.ANALYSIS,
+            locked_analysis.id,
+            label=doc.original_filename,
+            target_user_id=doc.owner_id,
+        )
     await repo.delete(locked_analysis)

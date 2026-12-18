@@ -75,6 +75,20 @@ class AnalysisOptionsResponse(BaseModel):
     """What can be configured for an analysis, used to build the settings panel."""
 
     redaction_categories: list[RedactionCategory]
+    # False when Azure OpenAI is not configured, an administrator turned the AI analysis
+    # off or every model is disabled
     ai_analysis_available: bool
+    # Models disabled by an administrator are not listed
     ai_models: list[AiModelOption]
     default_ai_model: str
+    # False when an administrator turned anonymization off for everyone
+    anonymization_enabled: bool = True
+    # Whether the user may turn these stages off for one analysis (set by an administrator)
+    anonymization_can_be_disabled: bool = True
+    ai_analysis_can_be_disabled: bool = True
+    # When automatic type detection is off, the user has to choose the document type
+    type_detection_enabled: bool = True
+    strict_rules_enabled: bool = True
+    # Other global settings in effect: models_blocked, profiles_blocked, rules_blocked.
+    # The frontend shows them behind the "!" in the header.
+    notices: list[str] = Field(default_factory=list)
