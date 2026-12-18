@@ -17,15 +17,11 @@ logger = structlog.get_logger(__name__)
 
 
 async def sync_ai_models() -> None:
-    """Models and the default one follow AZURE_OPENAI_MODELS / AZURE_OPENAI_DEFAULT_MODEL."""
+    """Add models from AZURE_OPENAI_MODELS; settings saved in the admin panel are kept."""
     try:
         async with AsyncSessionLocal() as session:
             system = SystemSettingsService(session)
             await system.sync_ai_models_from_env()
-            wanted = settings.AZURE_OPENAI_DEFAULT_MODEL
-            if wanted and wanted in settings.ai_models:
-                await system.set_model_enabled(wanted, enabled=True)
-                await system.set_default_model(wanted)
             await session.commit()
     except Exception:
         # A database without the latest migration must not stop the API.

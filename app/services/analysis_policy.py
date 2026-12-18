@@ -37,6 +37,40 @@ def completed() -> dict[str, Any]:
     return stage_entry(StageOutcome.COMPLETED)
 
 
+async def _apply_ai_policy(
+    system: SystemSettingsService, ai: StageFlags, options: AnalysisOptions
+) -> tuple[AnalysisOptions, dict[str, Any]]:
+    if not ai.enabled:
+        options = options.model_copy(update={"ai_analysis_enabled": False, "ai_model": None})
+        stage = skipped(StageSkipReason.DISABLED_BY_ADMIN)
+    elif not options.ai_analysis_enabled:
+        if ai.user_can_skip:
+            stage = skipped(StageSkipReason.DISABLED_BY_USER)
+        elif not settings.ai_analysis_available:
+            stage = skipped(StageSkipReason.NOT_CONFIGURED)
+        else:
+            raise ValidationError(
+                "The AI analysis is required by the administrator and cannot be turned off.",
+                code="ai_analysis_required",
+            )
+    elif settings.ai_analysis_available:
+        # Stored resolved, so the analysis keeps its model when the default changes
+        model = await system.resolve_model(options.ai_model)
+        options = options.model_copy(update={"ai_model": model})
+        stage = stage_entry(PENDING)
+    else:
+        # Without Azure OpenAI the analysis runs without AI; a wrong model is still an error
+        requested = options.ai_model
+        if requested is not None and requested not in {
+            available.name for available in await system.available_models()
+        }:
+            raise ValidationError(f"AI model '{requested}' is not available")
+        options = options.model_copy(update={"ai_model": requested or await system.default_model()})
+        stage = skipped(StageSkipReason.NOT_CONFIGURED)
+
+    return options, stage
+
+
 async def apply_admin_policy(
     session: AsyncSession, options: AnalysisOptions
 ) -> tuple[AnalysisOptions, dict[str, Any]]:
@@ -65,31 +99,9 @@ async def apply_admin_policy(
     else:
         stages[AnalysisStage.ANONYMIZATION] = stage_entry(PENDING)
 
-    ai = flags[AnalysisStage.AI_ANALYSIS]
-    if not ai.enabled:
-        options = options.model_copy(update={"ai_analysis_enabled": False, "ai_model": None})
-        stages[AnalysisStage.AI_ANALYSIS] = skipped(StageSkipReason.DISABLED_BY_ADMIN)
-    elif not options.ai_analysis_enabled:
-        if not ai.user_can_skip:
-            raise ValidationError(
-                "The AI analysis is required by the administrator and cannot be turned off.",
-                code="ai_analysis_required",
-            )
-        stages[AnalysisStage.AI_ANALYSIS] = skipped(StageSkipReason.DISABLED_BY_USER)
-    elif settings.ai_analysis_available:
-        # Stored resolved, so the analysis keeps its model when the default changes
-        model = await system.resolve_model(options.ai_model)
-        options = options.model_copy(update={"ai_model": model})
-        stages[AnalysisStage.AI_ANALYSIS] = stage_entry(PENDING)
-    else:
-        # Without Azure OpenAI the analysis runs without AI; a wrong model is still an error
-        requested = options.ai_model
-        if requested is not None and requested not in {
-            available.name for available in await system.available_models()
-        }:
-            raise ValidationError(f"AI model '{requested}' is not available")
-        options = options.model_copy(update={"ai_model": requested or await system.default_model()})
-        stages[AnalysisStage.AI_ANALYSIS] = skipped(StageSkipReason.NOT_CONFIGURED)
+    options, stages[AnalysisStage.AI_ANALYSIS] = await _apply_ai_policy(
+        system, flags[AnalysisStage.AI_ANALYSIS], options
+    )
 
     for stage in (AnalysisStage.STRICT_RULES, AnalysisStage.TYPE_DETECTION):
         stages[stage] = (

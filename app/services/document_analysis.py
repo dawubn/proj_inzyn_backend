@@ -4,7 +4,8 @@ from typing import Any
 
 import structlog
 
-from app.core.exceptions import ConflictError, NotFoundError
+from app.core.exceptions import ConflictError, NotFoundError, ValidationError
+from app.enums.admin import AnalysisStage
 from app.enums.analysis import ACTIVE_STATUSES, TERMINAL_STATUSES, AnalysisStatus
 from app.enums.document import DocumentStatus
 from app.models.document_analysis import DocumentAnalysis
@@ -63,6 +64,16 @@ class DocumentAnalysisService:
         doc = await self._docs.get_by_id(document_id)
         if not doc or doc.owner_id != owner_id:
             raise NotFoundError("Document not found")
+
+        if pipeline == "azure_ocr":
+            flags = await SystemSettingsService(self._analyses.session).stage_flags()
+            anonymization = flags[AnalysisStage.ANONYMIZATION]
+            if anonymization.enabled and not anonymization.user_can_skip:
+                raise ValidationError(
+                    "Anonymization is required by the administrator. "
+                    "The original document cannot be sent to Azure OCR.",
+                    code="anonymization_required",
+                )
 
         if pipeline == "legal_analysis":
             flags = await SystemSettingsService(self._analyses.session).stage_flags()
