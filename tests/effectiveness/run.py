@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import secrets
@@ -19,6 +18,7 @@ if __package__ in {None, ""}:
 from .support.backend import BackendClient
 from .support.catalog import resolve_document_types
 from .support.chart import open_chart, save_chart
+from .support.credentials import get_credentials
 from .support.generator import generate_documents
 from .support.models import (
     AnalysisResult,
@@ -31,8 +31,9 @@ from .support.models import (
     RunStatus,
     utc_now,
 )
-from .support.results import RunLogger, create_run_directory, save_results
-from .test_missing_fields import run_missing_fields
+from .support.results import RunLogger, classification_summary, create_run_directory, save_results
+from .support.scoring import missing_fields_summary, summary_by_document_type
+from .test_missing_fields import NOT_SUBMITTED, run_missing_fields
 from .test_report_generation import run_report_generation
 
 ReferenceSummaries = dict[str, dict[str, Any]]
@@ -57,6 +58,11 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--no-preview", action="store_true")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--reference-summaries", type=Path)
+    parser.add_argument(
+        "--ai-analysis",
+        action="store_true",
+        help="Also run the LLM legal analysis. It is not scored here and only adds cost.",
+    )
 
     return parser.parse_args()
 
@@ -87,6 +93,7 @@ def build_config(args: argparse.Namespace) -> RunConfig:
         poll_interval_seconds=args.poll,
         generate_only=args.generate_only,
         preview_chart=not args.no_preview,
+        ai_analysis=args.ai_analysis,
     )
 
 
@@ -115,27 +122,6 @@ def load_reference_summaries(path: Path | None) -> ReferenceSummaries:
         references[case_id] = summary
 
     return references
-
-
-def get_credentials() -> tuple[str | None, str | None, str | None]:
-    token = os.environ.get("TEST_ACCESS_TOKEN")
-
-    if token:
-        return token, None, None
-
-    email = os.environ.get("TEST_EMAIL")
-    password = os.environ.get("TEST_PASSWORD")
-
-    if not email:
-        email = input("Test account email: ").strip()
-
-    if password is None:
-        password = getpass.getpass("Test account password: ")
-
-    if not email or not password:
-        raise ValueError("Test account credentials are required.")
-
-    return None, email, password
 
 
 def format_percentage(value: float | None) -> str:
@@ -184,6 +170,12 @@ class BenchmarkRunner:
 
         if backend_stop and self.result.stop_reason is None:
             self.result.stop_reason = analysis.error or "Further submissions stopped."
+
+        # Repeated backend failures stop the run from the next document on.
+        if analysis.stage == "not_submitted" and self.result.stop_reason is None:
+            self.result.stop_reason = (analysis.error or "").removeprefix(NOT_SUBMITTED) or (
+                "Further submissions stopped."
+            )
 
         # Persist the analysis before report validation can fail.
         self.checkpoint()
@@ -254,7 +246,8 @@ class BenchmarkRunner:
     def execute_backend(self) -> None:
         self.logger.log(
             "run",
-            "Real OCR/LLM calls may incur charges. Documents and analyses remain on the backend.",
+            ("Real OCR/LLM calls" if self.config.ai_analysis else "Real OCR calls")
+            + " may incur charges. Documents and analyses remain on the backend.",
             level="WARNING",
         )
         token, email, password = get_credentials()
@@ -265,6 +258,7 @@ class BenchmarkRunner:
             email=email,
             password=password,
             on_event=self.logger,
+            analysis_params={"ai_analysis": self.config.ai_analysis},
         ) as backend:
             backend.check_health()
             backend.authenticate()
@@ -354,22 +348,46 @@ class BenchmarkRunner:
         finally:
             self.finalize()
 
-        write_summary(self.paths, self.result)
+        failures = self.run_failures()
+
+        if not self.config.generate_only:
+            failures += benchmark_failures(self.result)
+
+        # The printed verdict and the exit code come from the same list.
+        write_summary(self.paths, self.result, failures)
         self.preview_chart()
 
         if self.interrupted:
             return 130
 
-        if self.fatal_error or self.output_error or self.result.status == RunStatus.ABORTED:
-            return 1
+        return 1 if failures else 0
 
-        if self.config.generate_only:
-            return 0
+    def run_failures(self) -> list[str]:
+        """Problems of the run itself, which fail it whatever the metrics say."""
 
-        return 0 if benchmark_passed(self.result) else 1
+        failures: list[str] = []
+
+        if self.interrupted:
+            failures.append("Run interrupted by user.")
+
+        if self.fatal_error or self.result.status == RunStatus.ABORTED:
+            failures.append(f"Run aborted: {self.result.stop_reason or 'unexpected error'}")
+
+        if self.output_error:
+            failures.append("Results or chart could not be saved.")
+
+        return failures
 
 
-def write_summary(paths: RunPaths, result: BenchmarkResult) -> None:
+def format_interval(value: list[float] | None) -> str:
+    return "" if value is None else f" (95% CI {value[0] * 100:.1f}-{value[1] * 100:.1f}%)"
+
+
+def write_summary(
+    paths: RunPaths,
+    result: BenchmarkResult,
+    failures: list[str],
+) -> None:
     processed = sum(item.processed for item in result.analyses)
     lines = [
         "",
@@ -378,49 +396,132 @@ def write_summary(paths: RunPaths, result: BenchmarkResult) -> None:
         f"Generated: {len(result.cases)} / {result.config.document_count}; processed: {processed}",
     ]
 
-    if not result.config.generate_only:
-        metrics = result.missing_fields_metrics
+    if result.config.generate_only:
+        if failures:
+            lines.append("Generation: FAILED")
+            lines.extend(f"  - {reason}" for reason in failures)
+    else:
         reports = result.report_metrics
+        overall = missing_fields_summary(result.missing_fields_results)
+        classification = classification_summary(result)
 
         lines.extend(
             [
-                f"TP: {metrics.tp} | FN: {metrics.fn} | FP: {metrics.fp}",
-                f"Recall: {format_percentage(metrics.recall)} | "
-                f"Precision: {format_percentage(metrics.precision)}",
+                f"TP: {overall['tp']} | FN: {overall['fn']} | FP: {overall['fp']}"
+                f" | documents: {overall['documents']}",
+                f"Recall: {format_percentage(overall['recall'])}"
+                f"{format_interval(overall['recall_ci95'])} | "
+                f"Precision: {format_percentage(overall['precision'])}"
+                f"{format_interval(overall['precision_ci95'])}",
                 f"Reports passed: {reports.passed} / {reports.processed}; "
                 f"checked: {reports.checked}; "
                 f"consistency: {format_percentage(reports.success_rate)}",
+                f"Document type detected correctly: {classification['correct']}"
+                f" / {classification['processed']}"
+                f" ({format_percentage(classification['accuracy'])}"
+                f"; not reported: {classification['not_reported']}; not scored)",
+                "Per document type (n = documents; small n gives wide intervals):",
             ]
         )
+
+        document_types = {case.case_id: case.document_type for case in result.cases}
+
+        for name, summary in summary_by_document_type(
+            result.missing_fields_results, document_types
+        ).items():
+            lines.append(
+                f"    {name:<18} n={summary['documents']:<3}"
+                f" recall {format_percentage(summary['recall']):>8}"
+                f"{format_interval(summary['recall_ci95'])}"
+                f"   precision {format_percentage(summary['precision']):>8}"
+                f"{format_interval(summary['precision_ci95'])}"
+            )
+
+        lines.append("Benchmark: " + ("FAILED" if failures else "PASSED"))
+        lines.extend(f"  - {reason}" for reason in failures)
 
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
 
 
-def benchmark_passed(result: BenchmarkResult) -> bool:
-    execution_complete = len(result.analyses) == len(result.cases) and all(
-        item.processed
-        and item.report_available
-        and item.pdf_downloaded
-        and item.error is None
-        and item.export_error is None
-        for item in result.analyses
-    )
+def _shown(case_ids: list[str]) -> str:
+    return ", ".join(case_ids[:5]) + (" ..." if len(case_ids) > 5 else "")
 
-    detection_passed = len(result.missing_fields_results) == len(result.cases) and all(
-        assessment.exact_match
+
+def benchmark_failures(result: BenchmarkResult) -> list[str]:
+    """Reasons why the metrics do not pass; empty when they do.
+
+    Everything is counted by case ID, so duplicates or extra records cannot
+    hide a missing document.
+    """
+
+    failures: list[str] = []
+    case_ids = [case.case_id for case in result.cases]
+    recorded: dict[str, list[AnalysisResult]] = {}
+
+    for analysis in result.analyses:
+        recorded.setdefault(analysis.case_id, []).append(analysis)
+
+    duplicates = sorted(case_id for case_id, items in recorded.items() if len(items) > 1)
+    unknown = sorted(set(recorded) - set(case_ids))
+    complete = {
+        case_id
+        for case_id, items in recorded.items()
+        if len(items) == 1
+        and items[0].processed
+        and items[0].report_available
+        and items[0].pdf_downloaded
+        and items[0].error is None
+        and items[0].export_error is None
+    }
+    incomplete = [case_id for case_id in case_ids if case_id not in complete]
+
+    if incomplete:
+        failures.append(
+            f"Execution incomplete: {len(incomplete)} of {len(case_ids)} documents without a "
+            f"processed analysis, report and PDF ({_shown(incomplete)})."
+        )
+
+    if duplicates or unknown:
+        failures.append(
+            f"Unexpected analysis records: duplicated {_shown(duplicates) or 'none'}; "
+            f"unknown {_shown(unknown) or 'none'}."
+        )
+
+    assessed = {item.case_id for item in result.missing_fields_results}
+    unassessed = [case_id for case_id in case_ids if case_id not in assessed]
+
+    if unassessed:
+        failures.append(
+            f"No field assessment for {len(unassessed)} documents ({_shown(unassessed)})."
+        )
+
+    mismatches = [
+        f"{assessment.case_id}.{assessment.field_key}"
         for item in result.missing_fields_results
         for assessment in item.assessments
-        if assessment.absence_scored or assessment.defect_kind == DefectKind.INVALID_DATE
-    )
+        if (assessment.absence_scored or assessment.defect_kind == DefectKind.INVALID_DATE)
+        and not assessment.exact_match
+    ]
 
-    reports_passed = (
-        len(result.report_results) == len(result.cases)
-        and result.report_metrics.expected > 0
-        and result.report_metrics.passed == result.report_metrics.expected
-    )
+    if mismatches:
+        failures.append(
+            f"{len(mismatches)} scored fields differ from ground truth: {_shown(mismatches)}"
+        )
 
-    return execution_complete and detection_passed and reports_passed
+    reports = result.report_metrics
+    checked = {item.case_id for item in result.report_results}
+    unchecked = [case_id for case_id in case_ids if case_id not in checked]
+
+    if unchecked:
+        failures.append(f"No report check for {len(unchecked)} documents ({_shown(unchecked)}).")
+
+    if reports.expected == 0:
+        failures.append("No report was expected, so report consistency was not verified.")
+    elif reports.passed != reports.expected:
+        failures.append(f"Reports passed: {reports.passed} of {reports.expected} documents.")
+
+    return failures
 
 
 def main() -> int:
