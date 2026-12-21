@@ -8,12 +8,37 @@ from app.enums.analysis import AnalysisStatus, ProcessingStage
 from app.schemas.analysis_options import AnalysisOptions
 from app.schemas.common import OrmBase, TimestampSchema, UUIDSchema
 from app.schemas.custom_validation_profile import custom_document_type_name
+from app.schemas.user import UserSummary
+
+AI_SEVERITIES = ("critical", "high", "medium")
+
+
+def ai_issue_counts(legal_analysis_result: object) -> dict[str, int]:
+    """Findings of the AI analysis by severity; unknown severities are not counted."""
+    stats = dict.fromkeys(AI_SEVERITIES, 0)
+    if not isinstance(legal_analysis_result, dict):
+        return stats
+    errors = legal_analysis_result.get("errors", [])
+    if not isinstance(errors, list):
+        return stats
+    for error in errors:
+        if isinstance(error, dict):
+            severity = error.get("severity", "medium")
+            if severity in stats:
+                stats[severity] += 1
+    return stats
 
 
 class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
     """Lightweight response for listing analyses (without raw results)."""
 
     document_id: uuid.UUID
+    owner_id: uuid.UUID
+    # Set when an administrator started the analysis on the owner's document
+    requested_by_id: uuid.UUID | None = None
+    # Filled in lists; None when not loaded
+    owner: UserSummary | None = None
+    document_filename: str | None = None
     task_id: str | None
     status: AnalysisStatus
     processing_stage: ProcessingStage
@@ -34,6 +59,14 @@ class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
 
     tesseract_words: list[dict[str, Any]] | None
     legal_analysis_result: dict[str, Any] | None = None
+    # Outcome of each configurable stage: {"<stage>": {"status": "completed"|"skipped",
+    # "reason": "disabled_by_admin"|...}}. Skipped stages are shown as such in the timeline.
+    stages: dict[str, Any] = Field(default_factory=dict)
+
+    # Issues of the formal validation report; None while there is no report yet.
+    # Filled by the list endpoints, which load them together with the analysis.
+    formal_error_count: int | None = None
+    formal_warning_count: int | None = None
 
     # Internal queue data; only the analysis options from it are returned
     pipeline_params: dict[str, Any] = Field(default_factory=dict, exclude=True)
@@ -45,6 +78,15 @@ class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
     @computed_field
     def custom_document_type_name(self) -> str | None:
         return custom_document_type_name(self.pipeline_params)
+
+    @computed_field
+    def ai_model(self) -> str | None:
+        """Model that produced the result, or the one the analysis was started with."""
+        result = self.legal_analysis_result
+        if isinstance(result, dict) and "model" in result:
+            model = result.get("model")
+            return model if isinstance(model, str) else None
+        return AnalysisOptions.from_pipeline_params(self.pipeline_params).ai_model
 
     @property
     def progress_percent(self) -> int:
@@ -62,21 +104,7 @@ class DocumentAnalysisListResponse(UUIDSchema, TimestampSchema):
 
     @computed_field
     def irregularities_count(self) -> dict[str, int]:
-        if not self.legal_analysis_result or not isinstance(self.legal_analysis_result, dict):
-            return {"critical": 0, "high": 0, "medium": 0}
-
-        errors = self.legal_analysis_result.get("errors", [])
-        if not isinstance(errors, list):
-            return {"critical": 0, "high": 0, "medium": 0}
-
-        stats = {"critical": 0, "high": 0, "medium": 0}
-        for error in errors:
-            if isinstance(error, dict):
-                severity = error.get("severity", "medium")
-                if severity in stats:
-                    stats[severity] += 1
-
-        return stats
+        return ai_issue_counts(self.legal_analysis_result)
 
 
 class DocumentAnalysisResponse(DocumentAnalysisListResponse):

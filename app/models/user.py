@@ -28,6 +28,8 @@ class User(BaseModel):
     password_changed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Last successful sign-in; shown as activity in the admin panel
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     documents: Mapped[list[Document]] = relationship(back_populates="owner", lazy="noload")
 

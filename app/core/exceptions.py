@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
@@ -8,9 +10,19 @@ class AppError(Exception):
     # Stable name of the error for clients that react to it, sent next to the detail
     code: str | None = None
 
-    def __init__(self, detail: str | None = None) -> None:
+    def __init__(
+        self,
+        detail: str | None = None,
+        *,
+        code: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
         self.detail = detail or self.__class__.detail
         self.headers: dict[str, str] | None = None
+        if code is not None:
+            self.code = code
+        # Additional data sent next to the detail, e.g. rules that depend on a disabled one
+        self.extra = extra
 
 
 class NotFoundError(AppError):
@@ -103,7 +115,9 @@ class ClassifierNotReadyError(AppError):
 def register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(AppError)  # type: ignore[misc]
     async def app_error_handler(_request: Request, exc: AppError) -> JSONResponse:
-        content = {"detail": exc.detail}
+        content: dict[str, Any] = {"detail": exc.detail}
         if exc.code:
             content["code"] = exc.code
+        if exc.extra:
+            content.update(exc.extra)
         return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers)

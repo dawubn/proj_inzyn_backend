@@ -1,3 +1,10 @@
+"""Definitions of the built-in profiles: the source of the rule templates of the profile
+editor and of the data seeded into the database by migrations.
+
+They are not used to validate documents: the validation reads global profiles only from
+the database, so a profile disabled by an administrator is not replaced by these.
+"""
+
 from __future__ import annotations
 
 import uuid

@@ -4,7 +4,9 @@ from unittest.mock import MagicMock, patch
 from app.enums.document import DocumentType
 from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
+from app.models.validation_profile import ValidationProfile
 from app.services.formal_report import FormalValidationService
+from app.services.mvp_validation_profiles import build_rule_models, get_mvp_profile_definition
 from app.tasks.analysis import _validate_and_save_report
 
 
@@ -27,7 +29,13 @@ def test_batch_completeness_uses_each_detected_type_without_changing_classificat
             )
             document = Document(document_type=DocumentType.UNKNOWN)
             session = MagicMock()
-            session.execute.return_value.scalar_one_or_none.return_value = None
+            # The enabled global profile of the type, as seeded into the database
+            definition = get_mvp_profile_definition(dtype)
+            session.execute.return_value.scalar_one_or_none.return_value = (
+                ValidationProfile(name=definition.name, rules=build_rule_models(definition))
+                if definition
+                else None
+            )
             _validate_and_save_report(session, analysis, document, dtype, confidence)
             summary = save.call_args.args[-1]
             assert summary["effective_document_type"] == dtype.value

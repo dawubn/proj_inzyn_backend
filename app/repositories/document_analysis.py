@@ -1,11 +1,48 @@
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import String, and_, cast, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.enums.analysis import ACTIVE_STATUSES, AnalysisStatus
+from app.models.analysis_report import AnalysisReport
+from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
+from app.models.user import User
 from app.repositories.base import BaseRepository
+
+# Model name of an analysis: the one that produced the result, else the one it was started with
+ANALYSIS_MODEL = func.coalesce(
+    DocumentAnalysis.legal_analysis_result["model"].astext,
+    DocumentAnalysis.pipeline_params["options"]["ai_model"].astext,
+)
+# Value of the model filter for analyses that ran without the AI analysis
+NO_MODEL = "none"
+
+
+@dataclass
+class AnalysisFilters:
+    """Filters of the analysis lists in the admin panel. Empty values do not filter."""
+
+    owner_id: uuid.UUID | None = None
+    statuses: Sequence[AnalysisStatus] = field(default_factory=tuple)
+    model: str | None = None
+    search: str | None = None
+    created_after: datetime | None = None
+    document_id: uuid.UUID | None = None
+
+
+@dataclass
+class AnalysisRow:
+    """An analysis with what the lists show next to it."""
+
+    analysis: DocumentAnalysis
+    document_filename: str
+    owner: User
+    formal_error_count: int | None
+    formal_warning_count: int | None
 
 
 class DocumentAnalysisRepository(BaseRepository[DocumentAnalysis]):
@@ -133,3 +170,60 @@ class DocumentAnalysisRepository(BaseRepository[DocumentAnalysis]):
             .order_by(DocumentAnalysis.owner_id.asc())
         )
         return list(result.scalars().all())
+
+    async def list_with_context(
+        self, filters: AnalysisFilters, *, offset: int = 0, limit: int | None = 20
+    ) -> tuple[list[AnalysisRow], int]:
+        """Analyses with their document name, owner and report counts, newest first."""
+        stmt = (
+            select(
+                DocumentAnalysis,
+                Document.original_filename,
+                User,
+                AnalysisReport.error_count,
+                AnalysisReport.warning_count,
+            )
+            .join(Document, DocumentAnalysis.document_id == Document.id)
+            .join(User, DocumentAnalysis.owner_id == User.id)
+            .outerjoin(AnalysisReport, AnalysisReport.analysis_id == DocumentAnalysis.id)
+        )
+        if filters.owner_id is not None:
+            stmt = stmt.where(DocumentAnalysis.owner_id == filters.owner_id)
+        if filters.document_id is not None:
+            stmt = stmt.where(DocumentAnalysis.document_id == filters.document_id)
+        if filters.statuses:
+            stmt = stmt.where(DocumentAnalysis.status.in_(list(filters.statuses)))
+        if filters.created_after is not None:
+            stmt = stmt.where(DocumentAnalysis.created_at >= filters.created_after)
+        if filters.model == NO_MODEL:
+            stmt = stmt.where(ANALYSIS_MODEL.is_(None))
+        elif filters.model:
+            stmt = stmt.where(ANALYSIS_MODEL.is_not_distinct_from(filters.model))
+        if filters.search:
+            pattern = f"%{filters.search.strip()}%"
+            stmt = stmt.where(
+                or_(
+                    Document.original_filename.ilike(pattern),
+                    cast(DocumentAnalysis.id, String).ilike(f"{filters.search.strip()}%"),
+                    User.email.ilike(pattern),
+                )
+            )
+
+        total = (
+            await self.session.execute(select(func.count()).select_from(stmt.subquery()))
+        ).scalar_one()
+        stmt = stmt.order_by(DocumentAnalysis.created_at.desc(), DocumentAnalysis.id.desc())
+        stmt = stmt.offset(offset)
+        if limit is not None:
+            stmt = stmt.limit(limit)
+        rows = (await self.session.execute(stmt)).all()
+        return [
+            AnalysisRow(
+                analysis=analysis,
+                document_filename=filename,
+                owner=owner,
+                formal_error_count=errors,
+                formal_warning_count=warnings,
+            )
+            for analysis, filename, owner, errors, warnings in rows
+        ], int(total)

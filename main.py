@@ -9,15 +9,29 @@ from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
-from app.db.session import engine
+from app.db.session import AsyncSessionLocal, engine
+from app.services.system_settings import SystemSettingsService
 
 configure_logging()
 logger = structlog.get_logger(__name__)
 
 
+async def sync_ai_models() -> None:
+    """Add models from AZURE_OPENAI_MODELS; settings saved in the admin panel are kept."""
+    try:
+        async with AsyncSessionLocal() as session:
+            system = SystemSettingsService(session)
+            await system.sync_ai_models_from_env()
+            await session.commit()
+    except Exception:
+        # A database without the latest migration must not stop the API.
+        logger.exception("AI models could not be synchronized with the configuration")
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Starting up", env=settings.APP_ENV)
+    await sync_ai_models()
     yield
     await engine.dispose()
     logger.info("Shutting down")
@@ -38,8 +52,9 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    # Retry-After tells the frontend how long to wait after too many requests
-    expose_headers=["Content-Disposition", "Retry-After"],
+    # Retry-After tells the frontend how long to wait after too many requests;
+    # X-Total-Count is the number of all items of a list sent with a limit
+    expose_headers=["Content-Disposition", "Retry-After", "X-Total-Count"],
 )
 
 register_exception_handlers(app)

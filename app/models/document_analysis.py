@@ -56,6 +56,12 @@ class DocumentAnalysis(BaseModel):
         nullable=False,
         index=True,
     )
+    # Who started the analysis when it was not the owner (an administrator)
+    requested_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
     task_id: Mapped[str | None] = mapped_column(
         String(255),
@@ -149,6 +155,14 @@ class DocumentAnalysis(BaseModel):
     error_message: Mapped[str | None] = mapped_column(
         Text,
         nullable=True,
+    )
+    # Outcome of each configurable stage by stage name: a status (completed or skipped)
+    # and, for skipped stages, the reason (see StageSkipReason)
+    stages: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
     )
 
     document: Mapped[Document] = relationship(

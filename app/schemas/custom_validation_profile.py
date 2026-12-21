@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -118,10 +119,15 @@ class PrivateProfileSummary(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    owner_id: uuid.UUID | None = None
     name: str
     description: str | None
     document_type: DocumentType | None
     revision: int
+    # Blocked by an administrator: visible to the owner, but cannot start an analysis
+    blocked_by_admin: bool = False
+    blocked_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class PrivateProfileResponse(PrivateProfileSummary):

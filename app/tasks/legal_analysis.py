@@ -21,14 +21,17 @@ import structlog
 from celery import Task
 from sqlalchemy.orm import Session
 
+from app.enums.admin import AnalysisStage, StageSkipReason
 from app.enums.analysis import TERMINAL_STATUSES, AnalysisStatus, ProcessingStage
 from app.enums.document import DocumentStatus, DocumentType
 from app.models.document import Document
 from app.models.document_analysis import DocumentAnalysis
-from app.schemas.analysis_options import AnalysisOptions
+from app.schemas.analysis_options import ALL_REDACTION_CATEGORIES, AnalysisOptions
+from app.services.analysis_policy import completed, skipped
 from app.services.formal_report import coerce_document_type
 from app.services.formal_validation import FormalDocumentExtractor
 from app.services.redaction_rules import scrub_text
+from app.services.system_settings import is_model_blocked_sync, load_stage_flags_sync
 from app.tasks.analysis import _validate_and_save_report
 from app.tasks.celery_app import celery_app
 from app.tasks.local_ocr import (
@@ -43,6 +46,7 @@ if TYPE_CHECKING:
     from structlog.stdlib import BoundLogger
 
     from app.adapters.azure_ocr import OCRResult
+    from app.services.formal_validation import FormalExtractionResult
 
 logger = structlog.get_logger(__name__)
 
@@ -486,17 +490,98 @@ def _ai_model_used(options: AnalysisOptions) -> str | None:
     return options.ai_model or settings.AZURE_OPENAI_DEFAULT_MODEL
 
 
-def _run_ai_analysis(
+def _enforce_anonymization(
+    session: Session, options: AnalysisOptions, log: BoundLogger
+) -> AnalysisOptions:
+    """Mask every kind of data when an administrator made anonymization required after the
+    user had turned it off and the analysis was queued."""
+    anonymization = load_stage_flags_sync(session)[AnalysisStage.ANONYMIZATION]
+    if options.anonymization_enabled or anonymization.user_can_skip:
+        return options
+    log.info("Anonymization required by an administrator, masking all data")
+    return options.model_copy(
+        update={
+            "anonymization_enabled": True,
+            "redaction_categories": list(ALL_REDACTION_CATEGORIES),
+        }
+    )
+
+
+def _detect_document_type(
+    session: Session,
+    text_content: str,
+    extraction: FormalExtractionResult,
+    fallback_type: DocumentType,
+    log: BoundLogger,
+) -> tuple[DocumentType, float, bool]:
+    """Type and confidence of the document, and whether automatic detection ran.
+
+    When an administrator turned detection off, the type chosen by the user is used as it is.
+    """
+    if not load_stage_flags_sync(session)[AnalysisStage.TYPE_DETECTION].enabled:
+        log.info("Type detection turned off by an administrator, skipping")
+        return fallback_type, (0.0 if fallback_type == DocumentType.UNKNOWN else 1.0), False
+    document_type, confidence = _classify_document(
+        text_content, extraction.document_type, extraction.confidence, log
+    )
+    return document_type, confidence, True
+
+
+def _legal_result(
+    prompt: str,
+    legal_analysis: dict[str, Any],
+    errors: list[dict[str, Any]],
+    options: AnalysisOptions,
+    skip_reason: StageSkipReason | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "prompt": prompt,
+        "summary": legal_analysis.get("summary", ""),
+        "errors": errors,
+        "applicable_laws": legal_analysis.get("applicable_laws", []),
+        # True when the AI analysis was turned off (by the user or an administrator)
+        "skipped": skip_reason
+        in (
+            StageSkipReason.DISABLED_BY_USER,
+            StageSkipReason.DISABLED_BY_ADMIN,
+            StageSkipReason.MODEL_DISABLED,
+        ),
+        # Deployment that produced the result, None when the analysis did not run
+        "model": _ai_model_used(options) if skip_reason is None else None,
+    }
+    if skip_reason is not None:
+        result["skip_reason"] = str(skip_reason)
+    return result
+
+
+def _ai_skip_reason(session: Session, options: AnalysisOptions) -> StageSkipReason | None:
+    """Why the AI analysis does not run, checked right before the call; None when it runs."""
+    from app.core.config import settings
+
+    if not load_stage_flags_sync(session)[AnalysisStage.AI_ANALYSIS].enabled:
+        return StageSkipReason.DISABLED_BY_ADMIN
+    if not options.ai_analysis_enabled:
+        return StageSkipReason.DISABLED_BY_USER
+    if not settings.ai_analysis_available:
+        return StageSkipReason.NOT_CONFIGURED
+    model = _ai_model_used(options)
+    if model is not None and is_model_blocked_sync(session, model):
+        return StageSkipReason.MODEL_DISABLED
+    return None
+
+
+def _run_ai_analysis(  # noqa: PLR0913 - analysis inputs and the reason to skip it
     options: AnalysisOptions,
     ocr_text: str,
     page_count: int,
     original_filename: str,
     log: BoundLogger,
+    skip_reason: StageSkipReason | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return the prompt and the result of the legal analysis, or empty ones when it is off."""
-    model = _ai_model_used(options)
+    model = None if skip_reason is not None else _ai_model_used(options)
     if model is None:
-        log.info("AI analysis turned off or not configured, skipping")
+        log.info("AI analysis turned off or not configured, skipping", reason=skip_reason)
         return "", {"summary": "", "errors": [], "applicable_laws": []}
 
     prompt = _build_legal_analysis_prompt(ocr_text, original_filename, page_count)
@@ -564,6 +649,9 @@ def run_legal_analysis_task(
             params.pop("pending_task", None)
             analysis.pipeline_params = params
 
+        stages: dict[str, Any] = dict(analysis.stages or {})
+        options = _enforce_anonymization(session, options, log)
+
         session.commit()
 
         log.info(
@@ -587,6 +675,12 @@ def run_legal_analysis_task(
         analysis = _checkpoint(session, analysis_uuid, task_id)
         analysis.processing_stage = ProcessingStage.REDACTION
         analysis.processing_step = 2
+        stages[AnalysisStage.ANONYMIZATION] = (
+            completed()
+            if options.anonymization_enabled
+            else skipped(StageSkipReason.DISABLED_BY_USER)
+        )
+        analysis.stages = dict(stages)
         session.commit()
 
         # Preserve this artifact for on-demand page previews.
@@ -622,11 +716,8 @@ def run_legal_analysis_task(
             fallback_document_type=fallback_type,
         )
         text_content = str(extraction.fields.get("document_text", "")).strip()
-        document_type, classification_confidence = _classify_document(
-            text_content,
-            extraction.document_type,
-            extraction.confidence,
-            log,
+        document_type, classification_confidence, detection_on = _detect_document_type(
+            session, text_content, extraction, fallback_type, log
         )
 
         analysis = _checkpoint(session, analysis_uuid, task_id)
@@ -634,15 +725,25 @@ def run_legal_analysis_task(
         analysis.classification_confidence = classification_confidence
         analysis.extracted_fields = extraction.fields
         analysis.status = AnalysisStatus.VALIDATING
+        stages[AnalysisStage.TYPE_DETECTION] = (
+            completed() if detection_on else skipped(StageSkipReason.DISABLED_BY_ADMIN)
+        )
+        analysis.stages = dict(stages)
 
         document = _get_document_or_raise(session, document_uuid)
-        document.suggested_document_type = document_type
+        # A type the user chose is not a suggestion
+        document.suggested_document_type = (
+            document_type if detection_on else document.suggested_document_type
+        )
         session.commit()
 
         analysis = _checkpoint(session, analysis_uuid, task_id)
         analysis.status = AnalysisStatus.IN_PROGRESS
         analysis.processing_step = 4
-        if options.ai_analysis_enabled:
+        # Checked right before the call: the stage or the model may have been turned off
+        # by an administrator while the analysis waited in the queue
+        ai_skip_reason = _ai_skip_reason(session, options)
+        if ai_skip_reason is None:
             analysis.processing_stage = ProcessingStage.LLM_ANALYSIS
         session.commit()
 
@@ -658,7 +759,7 @@ def run_legal_analysis_task(
                 unmasked_handwriting=_unmasked_handwriting(ocr_result.raw),
             )
         prompt, legal_analysis = _run_ai_analysis(
-            options, ocr_text, ocr_result.page_count, original_filename, log
+            options, ocr_text, ocr_result.page_count, original_filename, log, ai_skip_reason
         )
         errors_with_bbox = _map_legal_errors(
             legal_analysis.get("errors", []),
@@ -669,20 +770,27 @@ def run_legal_analysis_task(
         analysis = _checkpoint(session, analysis_uuid, task_id)
 
         document = _get_document_or_raise(session, document_uuid)
+        strict_rules = load_stage_flags_sync(session)[AnalysisStage.STRICT_RULES].enabled
         _validate_and_save_report(
-            session, analysis, document, document_type, classification_confidence, extraction
+            session,
+            analysis,
+            document,
+            document_type,
+            classification_confidence,
+            extraction,
+            strict_rules=strict_rules,
         )
 
-        analysis.legal_analysis_result = {
-            "prompt": prompt,
-            "summary": legal_analysis.get("summary", ""),
-            "errors": errors_with_bbox,
-            "applicable_laws": legal_analysis.get("applicable_laws", []),
-            # True when the user turned the AI analysis off for this analysis
-            "skipped": not options.ai_analysis_enabled,
-            # Deployment that produced the result, None when the analysis did not run
-            "model": _ai_model_used(options),
-        }
+        analysis.legal_analysis_result = _legal_result(
+            prompt, legal_analysis, errors_with_bbox, options, ai_skip_reason
+        )
+        stages[AnalysisStage.AI_ANALYSIS] = (
+            completed() if ai_skip_reason is None else skipped(ai_skip_reason)
+        )
+        stages[AnalysisStage.STRICT_RULES] = (
+            completed() if strict_rules else skipped(StageSkipReason.DISABLED_BY_ADMIN)
+        )
+        analysis.stages = {str(key): value for key, value in stages.items()}
         analysis.status = AnalysisStatus.COMPLETED
         analysis.processing_stage = ProcessingStage.COMPLETED
         analysis.processing_step = 4
